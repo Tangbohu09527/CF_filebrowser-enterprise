@@ -99,12 +99,13 @@ func TestTrashPurgeHTTPKeepsAuditAndRestrictsAccess(t *testing.T) {
 		t.Fatalf("missing purge audit: %s", result)
 	}
 	list = expect(admin, trashListHandler, http.MethodGet, "/api/trash?source=source1", "", nil, http.StatusOK)
-	if !strings.Contains(list, `"usage_bytes":0`) {
+	if !strings.Contains(list, `"usage_bytes":0`) || strings.Contains(list, id) || !strings.Contains(list, `"total":0`) {
 		t.Fatalf("retained usage after purge: %s", list)
 	}
 }
 
 func TestTrashDailyCleanupCatchesUpAfterRestart(t *testing.T) {
+	createTrashFixture(t) // initialize the same durable audit store used by the scheduled cleanup
 	source := t.TempDir()
 	const id = "cleanup-window-test-0001"
 	now := time.Now()

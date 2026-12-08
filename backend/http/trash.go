@@ -21,12 +21,12 @@ import (
 )
 
 func registerTrashRoutes(api *http.ServeMux) {
-	api.HandleFunc("POST /trash", withUser(trashPostHandler))
+	api.HandleFunc("POST /trash", withUser(auditRejected("file.trash", trashPostHandler)))
 	api.HandleFunc("GET /trash", withUser(trashListHandler))
 	api.HandleFunc("GET /trash/{id}", withUser(trashGetHandler))
-	api.HandleFunc("POST /trash/{id}/restore", withUser(trashRestoreHandler))
+	api.HandleFunc("POST /trash/{id}/restore", withUser(auditRejected("file.restore", trashRestoreHandler)))
 	api.HandleFunc("GET /trash/purge/preview", withUser(trashPurgePreviewHandler))
-	api.HandleFunc("POST /trash/purge", withUser(trashPurgeHandler))
+	api.HandleFunc("POST /trash/purge", withUser(auditRejected("file.purge", trashPurgeHandler)))
 	api.HandleFunc("PUT /trash/retention", withUser(trashRetentionHandler))
 }
 
@@ -206,7 +206,19 @@ func trashPostHandler(w http.ResponseWriter, r *http.Request, d *requestContext)
 		return trashStatus(err)
 	}
 	defer s.Close()
-	item, err := s.Trash(trash.Item{OperationID: request.OperationID, Source: request.Source, OriginalPath: filename, ActorID: d.user.ID, Actor: d.user.Username})
+	var item *trash.Item
+	perform := func() error {
+		var e error
+		item, e = s.Trash(trash.Item{OperationID: request.OperationID, Source: request.Source, OriginalPath: filename, ActorID: d.user.ID, Actor: d.user.Username})
+		return e
+	}
+	if _, peekErr := s.Peek(request.OperationID); peekErr == nil {
+		err = perform()
+	} else if os.IsNotExist(peekErr) {
+		err = auditMutation(d, "file.trash", request.Source, filename, "", "", request.OperationID, perform)
+	} else {
+		err = peekErr
+	}
 	if err != nil {
 		return trashStatus(err)
 	}
@@ -302,7 +314,11 @@ func trashRestoreHandler(w http.ResponseWriter, r *http.Request, d *requestConte
 	if err = trashAuthorizeItem(d.user, idx, scope, item); err != nil {
 		return trashStatus(err)
 	}
-	item, err = s.Restore(item.OperationID, request.RestoreOperationID, destination, d.user.ID, d.user.Username)
+	err = auditMutation(d, "file.restore", item.Source, item.OriginalPath, item.Source, destination, item.OperationID, func() error {
+		var e error
+		item, e = s.Restore(item.OperationID, request.RestoreOperationID, destination, d.user.ID, d.user.Username)
+		return e
+	})
 	if err != nil {
 		return trashStatus(err)
 	}
@@ -394,6 +410,9 @@ func renderTrashList(w http.ResponseWriter, r *http.Request, user *users.User, i
 		item, loadErr = s.Get(id)
 		if loadErr != nil {
 			return trashStatus(loadErr)
+		}
+		if item.State == "purged" {
+			continue
 		}
 		occupied, loadErr := s.OccupiedBytes(item)
 		if loadErr != nil {

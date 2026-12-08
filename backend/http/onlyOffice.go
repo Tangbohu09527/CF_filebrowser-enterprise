@@ -650,7 +650,7 @@ func processOnlyOfficeCallback(w http.ResponseWriter, r *http.Request, d *reques
 		}
 		fullIndexPath := utils.JoinPathAsUnix(userScope, path)
 
-		writeErr := files.WriteFile(source, fullIndexPath, doc.Body)
+		writeErr := auditMutation(&requestContext{user: user}, "onlyoffice.save", source, fullIndexPath, "", "", "", func() error { return files.WriteFile(source, fullIndexPath, doc.Body) })
 		if writeErr != nil {
 			logger.Errorf("OnlyOffice callback: failed to write updated document to path=%s: %v",
 				path, writeErr)

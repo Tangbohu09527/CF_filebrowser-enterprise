@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	auditdb "github.com/gtsteffaniak/filebrowser/backend/database/audit"
 	"net/http"
 	"os"
 	"path"
@@ -189,7 +190,11 @@ func resourceDeleteHandler(w http.ResponseWriter, r *http.Request, d *requestCon
 	// delete thumbnails
 	preview.DelThumbs(r.Context(), *fileInfo)
 
-	err = files.DeleteFiles(source, fileInfo.RealPath, fileInfo.Type == "directory")
+	scope, scopeErr := d.user.GetScopeForSourceName(source)
+	if scopeErr != nil {
+		return http.StatusForbidden, scopeErr
+	}
+	err = auditMutation(d, "file.delete", source, utils.JoinPathAsUnix(scope, path), "", "", "", func() error { return files.DeleteFiles(source, fileInfo.RealPath, fileInfo.Type == "directory") })
 	if err != nil {
 		return errToStatus(err), err
 	}
@@ -359,7 +364,7 @@ func resourceBulkDeleteHandler(w http.ResponseWriter, r *http.Request, d *reques
 			}
 
 			// Delete the file/directory
-			err = files.DeleteFiles(sourceName, fileInfo.RealPath, fileInfo.Type == "directory")
+			err = auditMutation(d, "file.delete", sourceName, utils.JoinPathAsUnix(d.share.Path, sanitizedPath), "", "", "", func() error { return files.DeleteFiles(sourceName, fileInfo.RealPath, fileInfo.Type == "directory") })
 			if err != nil {
 				logger.Errorf("resource bulk delete handler: error deleting file/directory: %v", err)
 				response.Failed = append(response.Failed, BulkDeleteItem{
@@ -427,7 +432,8 @@ func resourceBulkDeleteHandler(w http.ResponseWriter, r *http.Request, d *reques
 				})
 				continue
 			}
-			err = files.DeleteFiles(item.Source, fileInfo.RealPath, fileInfo.Type == "directory")
+			scope, _ := filePermUser.GetScopeForSourceName(item.Source)
+			err = auditMutation(d, "file.delete", item.Source, utils.JoinPathAsUnix(scope, sanitizedPath), "", "", "", func() error { return files.DeleteFiles(item.Source, fileInfo.RealPath, fileInfo.Type == "directory") })
 			if err != nil {
 				response.Failed = append(response.Failed, BulkDeleteItem{
 					Source:  item.Source,
@@ -599,7 +605,9 @@ func resourcePostHandler(w http.ResponseWriter, r *http.Request, d *requestConte
 	defer unlockTarget()
 
 	// Check permissions and file/folder conflicts before any write.
+	uploadAction := auditdb.ActionFileUpload
 	if stat, statErr := os.Stat(realPath); statErr == nil {
+		uploadAction = auditdb.ActionFileModify
 		if d.share == nil && !d.user.Permissions.Modify {
 			return http.StatusForbidden, fmt.Errorf("user is not allowed to modify")
 		}
@@ -634,7 +642,7 @@ func resourcePostHandler(w http.ResponseWriter, r *http.Request, d *requestConte
 		dirOpts := fileOpts
 		dirOpts.Path = fullIndexPath
 
-		err = files.WriteDirectory(dirOpts)
+		err = auditMutation(d, "file.mkdir", source, fullIndexPath, "", "", "", func() error { return files.WriteDirectory(dirOpts) })
 		if err != nil {
 			logger.Debugf("error writing directory: %v", err)
 			return errToStatus(err), err
@@ -843,7 +851,9 @@ func resourcePostHandler(w http.ResponseWriter, r *http.Request, d *requestConte
 				return http.StatusInternalServerError, stateErr
 			}
 		}
-		err = files.MoveResource(false, source, source, tempFilePath, realPath, store.Share, store.Access)
+		err = auditMutation(d, uploadAction, source, fullIndexPath, "", "", "", func() error {
+			return files.MoveResource(false, source, source, tempFilePath, realPath, store.Share, store.Access)
+		})
 		if err != nil {
 			if tracked {
 				if resultErr := store.ChunkUploads.SetState(sessionKey, uploadFailed, chunkUploadTempTTL); resultErr != nil {
@@ -873,7 +883,7 @@ func resourcePostHandler(w http.ResponseWriter, r *http.Request, d *requestConte
 		preview.DelThumbs(r.Context(), *fileInfo)
 	}
 
-	err = files.WriteFile(fileOpts.Source, fullIndexPath, r.Body)
+	err = auditMutation(d, uploadAction, fileOpts.Source, fullIndexPath, "", "", "", func() error { return files.WriteFile(fileOpts.Source, fullIndexPath, r.Body) })
 	if err != nil {
 		logger.Debugf("error writing file: %v", err)
 		return errToStatus(err), err
@@ -941,7 +951,11 @@ func resourcePutHandler(w http.ResponseWriter, r *http.Request, d *requestContex
 		return errToStatus(statErr), statErr
 	}
 
-	err = files.WriteFile(source, fullIndexPath, r.Body)
+	mutation := auditdb.ActionFileModify
+	if os.IsNotExist(statErr) {
+		mutation = auditdb.ActionFileUpload
+	}
+	err = auditMutation(d, mutation, source, fullIndexPath, "", "", "", func() error { return files.WriteFile(source, fullIndexPath, r.Body) })
 	return errToStatus(err), err
 }
 
@@ -1172,14 +1186,24 @@ func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 		}
 
 		// Perform the action
-		err = patchAction(r.Context(), patchActionParams{
-			action:   req.Action,
-			srcIndex: item.FromSource,
-			dstIndex: item.ToSource,
-			src:      realSrc,
-			dst:      realDest,
-			d:        d,
-			isSrcDir: isSrcDir,
+		logicalSrc, relErr := filepath.Rel(srcIdx.Path, realSrc)
+		if relErr != nil {
+			return http.StatusInternalServerError, relErr
+		}
+		logicalDest, relErr := filepath.Rel(dstIdx.Path, realDest)
+		if relErr != nil {
+			return http.StatusInternalServerError, relErr
+		}
+		err = auditMutation(d, auditdb.Action("file."+req.Action), item.FromSource, filepath.ToSlash(logicalSrc), item.ToSource, filepath.ToSlash(logicalDest), "", func() error {
+			return patchAction(r.Context(), patchActionParams{
+				action:   req.Action,
+				srcIndex: item.FromSource,
+				dstIndex: item.ToSource,
+				src:      realSrc,
+				dst:      realDest,
+				d:        d,
+				isSrcDir: isSrcDir,
+			})
 		})
 		if err != nil {
 			logger.Errorf("Could not run patch action. src=%v dst=%v err=%v", realSrc, realDest, err)

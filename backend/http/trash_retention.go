@@ -177,7 +177,14 @@ func purgeTrashItem(idx *indexing.Index, scope string, d *requestContext, id str
 	if err = trashAuthorizeItem(d.user, idx, scope, item); err != nil {
 		return "", err
 	}
-	item, err = s.Purge(id, d.user.ID, d.user.Username, trash.PurgeManual)
+	if item.State == "purged" {
+		return item.State, nil
+	}
+	err = auditMutation(d, "file.purge", item.Source, item.OriginalPath, "", "", item.OperationID, func() error {
+		var e error
+		item, e = s.Purge(id, d.user.ID, d.user.Username, trash.PurgeManual)
+		return e
+	})
 	if err != nil {
 		return "", err
 	}
@@ -277,7 +284,20 @@ func cleanTrashSource(ctx context.Context, sourcePath string, cutoff time.Time) 
 		if err != nil {
 			return err
 		}
-		_, err = s.PurgeExpired(id, cutoff)
+		item, peekErr := s.Peek(id)
+		if peekErr != nil {
+			err = peekErr
+		} else {
+			currentPolicy, policyErr := s.RetentionPolicy()
+			if policyErr != nil {
+				err = policyErr
+			} else if due := currentPolicy.Deadline(item); due != nil && !due.After(cutoff) {
+				err = auditMutation(nil, "file.purge", item.Source, item.OriginalPath, "", "", id, func() error {
+					_, e := s.PurgeExpired(id, cutoff)
+					return e
+				})
+			}
+		}
 		s.Close()
 		if err != nil && firstFailure == nil {
 			firstFailure = err

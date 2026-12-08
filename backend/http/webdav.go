@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	auditdb "github.com/gtsteffaniak/filebrowser/backend/database/audit"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -462,6 +464,33 @@ func webDAVHandler(w http.ResponseWriter, r *http.Request, d *requestContext) (i
 		},
 	}
 
+	actions := map[string]auditdb.Action{"PUT": auditdb.ActionFileModify, "MKCOL": auditdb.ActionFileMkdir, "MOVE": auditdb.ActionFileMove, "COPY": auditdb.ActionFileCopy, "DELETE": auditdb.ActionFileDelete}
+	if action, ok := actions[r.Method]; ok {
+		destSource, dest := "", ""
+		if r.Method == "MOVE" || r.Method == "COPY" {
+			u, e := url.Parse(r.Header.Get("Destination"))
+			if e != nil {
+				return http.StatusBadRequest, e
+			}
+			if strings.HasPrefix(u.Path, prefix+"/") {
+				destSource = source
+				dest = utils.JoinPathAsUnix(userScope, strings.TrimPrefix(u.Path, prefix))
+			}
+		}
+		observer := &changeResponse{ResponseWriter: w}
+		d.changeOrigin = auditdb.OriginWebDAV
+		auditErr := auditMutation(d, action, source, utils.JoinPathAsUnix(userScope, requestPath), destSource, dest, "", func() error {
+			wd.ServeHTTP(observer, r)
+			if observer.status >= 400 {
+				return fmt.Errorf("webdav status %d", observer.status)
+			}
+			return nil
+		})
+		if auditErr != nil && observer.status == 0 {
+			return http.StatusInternalServerError, auditErr
+		}
+		return 200, nil
+	}
 	wd.ServeHTTP(w, r)
 	return 200, nil // errors and responses (XML-formatted) are handled by webdav handler
 }

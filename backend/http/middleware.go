@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	auditdb "github.com/gtsteffaniak/filebrowser/backend/database/audit"
 	"net"
 	"net/http"
 	"net/url"
@@ -30,21 +31,23 @@ import (
 )
 
 type requestContext struct {
-	user         *users.User
-	shareUser    *users.User
-	shareAccess  publicShareAccess
-	shareQuery   url.Values
-	shareRoute   publicShareRoute
-	shareScope   string
-	shareTargets []publicShareTarget
-	shareArchive []publicShareArchiveEntry
-	fileInfo     iteminfo.ExtendedFileInfo
-	token        string
-	share        *share.Link
-	ctx          context.Context
-	MaxBandwidth int
-	Data         interface{}
-	IndexPath    string
+	changeOrigin   auditdb.Origin
+	auditAttempted bool
+	user           *users.User
+	shareUser      *users.User
+	shareAccess    publicShareAccess
+	shareQuery     url.Values
+	shareRoute     publicShareRoute
+	shareScope     string
+	shareTargets   []publicShareTarget
+	shareArchive   []publicShareArchiveEntry
+	fileInfo       iteminfo.ExtendedFileInfo
+	token          string
+	share          *share.Link
+	ctx            context.Context
+	MaxBandwidth   int
+	Data           interface{}
+	IndexPath      string
 }
 
 type HttpResponse struct {
