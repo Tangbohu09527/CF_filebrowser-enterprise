@@ -164,6 +164,30 @@ func fileChangesHandler(w http.ResponseWriter, r *http.Request, d *requestContex
 		}
 		return "/" + strings.TrimLeft(strings.TrimPrefix(p, strings.TrimSuffix(path.Join("/", scope), "/")), "/")
 	}
+	// Reveal the other end of a move only inside an explicitly requested, readable
+	// business directory. Events unrelated to the primary root are still omitted.
+	related := []string{}
+	for _, value := range q["related_root"] {
+		clean, e := sanitizeAuthenticatedReadPath(value)
+		if e != nil || clean == "" || clean == "/" {
+			return http.StatusBadRequest, nil
+		}
+		p := path.Join("/", scope, filepath.ToSlash(clean))
+		if allowed(p) {
+			related = append(related, p)
+		}
+	}
+	counterpart := func(s, p string) string {
+		if s != source || p == "" || !allowed(p) {
+			return ""
+		}
+		for _, dir := range related {
+			if p == dir || strings.HasPrefix(p, dir+"/") {
+				return "/" + strings.TrimLeft(strings.TrimPrefix(p, strings.TrimSuffix(path.Join("/", scope), "/")), "/")
+			}
+		}
+		return ""
+	}
 	changes := []visibleChange{}
 	for _, ev := range page.Events {
 		if ev.Result != auditdb.ResultSuccess && ev.Result != auditdb.ResultUnknown {
@@ -172,6 +196,21 @@ func fileChangesHandler(w http.ResponseWriter, r *http.Request, d *requestContex
 		from, to := scoped(ev.Source, ev.Path), scoped(ev.TargetSource, ev.TargetPath)
 		if from == "" && to == "" {
 			continue
+		}
+		if ev.Action == "file.move" || ev.Action == "file.rename" {
+			if from == "" {
+				candidate := ev.Path
+				if strings.HasPrefix(root, strings.TrimSuffix(ev.TargetPath, "/")+"/") && ev.TargetPath != "" {
+					candidate = path.Join(candidate, strings.TrimPrefix(root, ev.TargetPath))
+				}
+				from = counterpart(ev.Source, candidate)
+			} else if to == "" {
+				candidate := ev.TargetPath
+				if strings.HasPrefix(root, strings.TrimSuffix(ev.Path, "/")+"/") && ev.Path != "" {
+					candidate = path.Join(candidate, strings.TrimPrefix(root, ev.Path))
+				}
+				to = counterpart(ev.TargetSource, candidate)
+			}
 		}
 		changes = append(changes, visibleChange{Action: ev.Action, Path: from, Target: to, OperationID: ev.OperationID, Uncertain: ev.Result == auditdb.ResultUnknown})
 	}

@@ -123,3 +123,39 @@ func TestUploadRenameReplaceDeleteFeed(t *testing.T) {
 		t.Fatalf("old journal not detected: %d %s", status, body)
 	}
 }
+
+func TestMoveIncludesOnlyAuthorizedCounterpartOfSelectedDirectory(t *testing.T) {
+	source, _, _ := createTrashFixture(t)
+	user := saveAPITokenTestUser(t, "knowledge-reader", source, users.Permissions{Browse: true, Modify: true, Create: true, Delete: true})
+	t.Setenv("FILEBROWSER_KNOWLEDGE_READER", user.Username)
+	move := MoveCopyRequest{Action: "move", Items: []MoveCopyItem{{FromSource: "source1", FromPath: "/public/sample.txt", ToSource: "source1", ToPath: "/archive-report.txt"}}}
+	status, body := callTrash(t, user, resourcePatchHandler, "PATCH", "/api/resources", "", move)
+	if status != 200 || !strings.Contains(body, "succeeded") {
+		t.Fatal(status, body)
+	}
+	query := "/api/changes?source=source1&root=/public&after=0"
+	read := func(url string) []visibleChange {
+		t.Helper()
+		code, result := callTrash(t, user, fileChangesHandler, "GET", url, "", nil)
+		var page struct{ Items []visibleChange }
+		if code != 200 || json.Unmarshal([]byte(result), &page) != nil {
+			t.Fatal(code, result)
+		}
+		return page.Items
+	}
+	if items := read(query); len(items) != 1 || items[0].Target != "" {
+		t.Fatal(items)
+	}
+	if items := read(query + "&related_root=/archive-report.txt"); len(items) != 1 || items[0].Target != "/archive-report.txt" {
+		t.Fatal(items)
+	}
+	if items := read("/api/changes?source=source1&root=/unrelated&related_root=/public&after=0"); len(items) != 0 {
+		t.Fatal(items)
+	}
+	if err := store.Access.DenyUser(source, "/archive-report.txt", user.Username); err != nil {
+		t.Fatal(err)
+	}
+	if items := read(query + "&related_root=/archive-report.txt"); len(items) != 1 || items[0].Target != "" {
+		t.Fatal(items)
+	}
+}
