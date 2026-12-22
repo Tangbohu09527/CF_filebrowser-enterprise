@@ -466,25 +466,29 @@ func shareDirectDownloadHandler(w http.ResponseWriter, r *http.Request, d *reque
 		return http.StatusBadRequest, fmt.Errorf("invalid source name: %s", source)
 	}
 
-	// Get user scope for this source
+	// A quick download uses the same user-relative path as a regular download.
+	// Validate the live target before reusing a link, even while indexing is behind.
+	if sourceInfo.Config.Private || !d.user.Permissions.Browse || !d.user.Permissions.Download {
+		return http.StatusForbidden, errors.ErrAccessDenied
+	}
 	userscope, err := d.user.GetScopeForSourceName(source)
+	if err != nil || userscope == "" {
+		return http.StatusForbidden, errors.ErrAccessDenied
+	}
+	cleanPath, err := sanitizeAuthenticatedReadPath(path)
 	if err != nil {
-		return http.StatusForbidden, err
+		return http.StatusBadRequest, err
 	}
-
-	// Validate the path exists and is a file (not a folder)
-	idx := indexing.GetIndex(source)
-	if idx == nil {
-		return http.StatusForbidden, fmt.Errorf("source with name not found: %s", source)
+	scopePath := utils.JoinPathAsUnix(userscope, cleanPath)
+	target, err := resolvePublicShareLogicalTarget(&requestContext{
+		share:      &share.Link{CommonShare: share.CommonShare{Path: scopePath}},
+		shareUser:  d.user,
+		shareScope: normalizePublicShareIndexPath(userscope),
+	}, sourceInfo.Path, scopePath)
+	if err != nil || utils.IsReservedStoragePath(scopePath) || utils.IsReservedStoragePath(target.RealPath) {
+		return http.StatusForbidden, errors.ErrAccessDenied
 	}
-
-	metadata, exists := idx.GetReducedMetadata(path, false)
-	if !exists {
-		return http.StatusBadRequest, fmt.Errorf("path is either not a file or not found: %s", path)
-	}
-
-	// Check if it's a file (not a directory)
-	if metadata.Type == "directory" {
+	if target.IsDir {
 		return http.StatusBadRequest, fmt.Errorf("path must be a file, not a directory: %s", path)
 	}
 
@@ -524,9 +528,6 @@ func shareDirectDownloadHandler(w http.ResponseWriter, r *http.Request, d *reque
 		return http.StatusInternalServerError, err
 	}
 
-	// Create the scope path
-	scopePath := utils.JoinPathAsUnix(userscope, path)
-
 	// Check if an existing share already matches these parameters
 	existingShares, err := store.Share.Gets(scopePath, sourceInfo.Path, d.user.ID)
 	if err == nil && len(existingShares) > 0 {
@@ -556,7 +557,7 @@ func shareDirectDownloadHandler(w http.ResponseWriter, r *http.Request, d *reque
 		Version: 1, // Set version for new shares
 		CommonShare: share.CommonShare{
 			Path:           scopePath,
-			Source:         idx.Path,
+			Source:         sourceInfo.Path,
 			DownloadsLimit: downloadCount,
 			MaxBandwidth:   downloadSpeed,
 			QuickDownload:  true, // Enable quick download for direct downloads
