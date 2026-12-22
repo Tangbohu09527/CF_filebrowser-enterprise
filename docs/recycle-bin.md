@@ -15,6 +15,14 @@ are configured display names. Paths are relative to the caller's **current**
 SourceScope, with a leading `/`; no filesystem paths or actor identities are
 accepted. Operation IDs contain 8–128 ASCII letters, digits, `_`, or `-`.
 
+The optional [restricted file account](FILE_CHANGE_LOG.md) has a narrow exception
+to the ordinary Delete gate. Only an explicitly granted full token can submit
+one verified file for recycling, then GET its own item by ID within the same
+current access rules. Include X-CF-Operation and X-CF-SHA256 on POST. A stale
+digest or conflicting ID returns 409. Keep the original ID to check the outcome.
+This exception never permits listing, reading restore attempts, restoring,
+permanent DELETE, purging or changing retention.
+
 | Request | Body / query | Result |
 | --- | --- | --- |
 | `POST /api/trash` | JSON `{source,path,operation_id}` | Durable plain item |

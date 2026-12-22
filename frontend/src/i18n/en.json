@@ -574,6 +574,9 @@
     "lockPassword": "Prevent the user from changing the password",
     "newUser": "New User",
     "permissions": {
+      "fileOrganize": "Organize files without replacing originals",
+      "shareDirect": "Share one file for download only",
+      "restrictedHelp": "For custom API tokens on one strict source. Enable browse, download and API. Disable admin, create, edit, delete and general sharing. Explicitly allow each directory.",
       "admin": "Administrator",
       "modify": "Edit files",
       "share": "Share files",

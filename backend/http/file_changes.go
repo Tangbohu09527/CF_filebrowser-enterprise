@@ -12,9 +12,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gtsteffaniak/filebrowser/backend/common/safefile"
 	"github.com/gtsteffaniak/filebrowser/backend/common/utils"
 	auditdb "github.com/gtsteffaniak/filebrowser/backend/database/audit"
 	"github.com/gtsteffaniak/filebrowser/backend/indexing"
+	"github.com/gtsteffaniak/filebrowser/backend/trash"
 )
 
 func operationHeader(r *http.Request) string {
@@ -90,6 +92,11 @@ func auditMutation(d *requestContext, action auditdb.Action, source, filename, t
 	if err != nil {
 		result = auditdb.ResultFailed
 		status = errToStatus(err)
+		if errors.Is(err, safefile.ErrUncertain) || errors.Is(err, trash.ErrUncertain) {
+			result, status = auditdb.ResultUnknown, http.StatusServiceUnavailable
+		} else if d != nil && d.organize {
+			status, _ = fileActionStatus(err)
+		}
 		if status == http.StatusForbidden || status == http.StatusUnauthorized {
 			result = auditdb.ResultDenied
 		}

@@ -542,6 +542,9 @@ func publicPauseHandler(w http.ResponseWriter, r *http.Request, d *requestContex
 // @Failure 500 {object} map[string]string "Internal server error"
 // @Router /api/resources [post]
 func resourcePostHandler(w http.ResponseWriter, r *http.Request, d *requestContext) (int, error) {
+	if d.organize && d.share == nil {
+		return organizeCreate(w, r, d)
+	}
 	path := r.URL.Query().Get("path")
 	source := r.URL.Query().Get("source")
 
@@ -974,6 +977,9 @@ func resourcePutHandler(w http.ResponseWriter, r *http.Request, d *requestContex
 // @Failure 500 {object} MoveCopyResponse "All operations failed"
 // @Router /api/resources [patch]
 func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestContext) (int, error) {
+	if d.organize && d.share == nil {
+		return organizeTransfer(w, r, d)
+	}
 	if !d.user.Permissions.Modify && d.share == nil {
 		return http.StatusForbidden, fmt.Errorf("user is not allowed to create or modify")
 	}

@@ -2,13 +2,11 @@
 
 package trash
 
-import "os"
+import (
+	"github.com/gtsteffaniak/filebrowser/backend/common/safefile"
+	"os"
+)
 
-// A no-overwrite hard link followed by unlink is recoverable if interrupted.
-// Both names remain recorded as pending until reconciliation; EXDEV fails closed.
-func moveNoReplace(root *os.Root, old, name string) error {
-	if err := root.Link(old, name); err != nil {
-		return err
-	}
-	return root.Remove(old)
+func moveNoReplace(root *os.Root, oldPath, newPath string) error {
+	return safefile.MoveNoReplace(root, oldPath, newPath)
 }

@@ -448,12 +448,27 @@ type DirectDownloadResponse struct {
 // @Failure 500 {object} map[string]string "Internal server error"
 // @Router /api/share/direct [get]
 func shareDirectDownloadHandler(w http.ResponseWriter, r *http.Request, d *requestContext) (int, error) {
+	if !d.user.Permissions.Share && !d.directShare {
+		return http.StatusForbidden, errors.ErrAccessDenied
+	}
 	// Extract query parameters
 	path := r.URL.Query().Get("path")
 	source := r.URL.Query().Get("source")
 	duration := r.URL.Query().Get("duration")
 	downloadCountStr := r.URL.Query().Get("count")
 	downloadSpeedStr := r.URL.Query().Get("speed")
+	if d.directShare {
+		if d.changeID == "" || expectedDigest(r) == "" || duration != "" || downloadCountStr != "" || downloadSpeedStr != "" {
+			return http.StatusBadRequest, fmt.Errorf("direct download requires a verified file and fixed limits")
+		}
+		file, e := actionPath(d, source, path)
+		if e != nil {
+			return fileActionStatus(e)
+		}
+		if e = file.verify(d, expectedDigest(r)); e != nil {
+			return fileActionStatus(e)
+		}
+	}
 
 	// Validate required parameters
 	if path == "" || source == "" {
@@ -530,7 +545,7 @@ func shareDirectDownloadHandler(w http.ResponseWriter, r *http.Request, d *reque
 
 	// Check if an existing share already matches these parameters
 	existingShares, err := store.Share.Gets(scopePath, sourceInfo.Path, d.user.ID)
-	if err == nil && len(existingShares) > 0 {
+	if !d.directShare && err == nil && len(existingShares) > 0 {
 		// Look for a share that matches our parameters
 		for _, existing := range existingShares {
 			if existing.DownloadsLimit == downloadCount &&
@@ -564,8 +579,14 @@ func shareDirectDownloadHandler(w http.ResponseWriter, r *http.Request, d *reque
 		},
 	}
 
-	// Save the share
-	if err := store.Share.Save(shareLink); err != nil {
+	// Dedicated links have a fixed lifetime, no write routes and one version.
+	if d.directShare {
+		shareLink.DownloadSHA256 = expectedDigest(r)
+		err = auditMutation(d, "share.create", source, scopePath, "", "", "", func() error { return store.Share.Save(shareLink) })
+	} else {
+		err = store.Share.Save(shareLink)
+	}
+	if err != nil {
 		return http.StatusInternalServerError, err
 	}
 

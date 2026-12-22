@@ -3,8 +3,6 @@
 package trash
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gtsteffaniak/filebrowser/backend/common/safefile"
 	"github.com/gtsteffaniak/filebrowser/backend/common/utils"
 )
 
@@ -126,36 +125,12 @@ func syncDir(root *os.Root, name string) error {
 	return f.Sync()
 }
 
-// safeParent pins each directory and rejects symlinks, including symlinks that
-// resolve within the Source. os.Root additionally prevents escaping the Source.
 func safeParent(root *os.Root, filename string) (*os.Root, string, error) {
-	if !fs.ValidPath(filename) || strings.ContainsAny(filename, "\\:") {
-		return nil, "", ErrInvalid
+	dir, name, err := safefile.Parent(root, filename)
+	if errors.Is(err, safefile.ErrInvalid) {
+		err = ErrInvalid
 	}
-	current, err := root.OpenRoot(".")
-	if err != nil {
-		return nil, "", err
-	}
-	parent := path.Dir(filename)
-	if parent != "." {
-		for _, component := range strings.Split(parent, "/") {
-			info, statErr := current.Lstat(component)
-			if statErr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-				current.Close()
-				if statErr != nil {
-					return nil, "", statErr
-				}
-				return nil, "", ErrInvalid
-			}
-			next, openErr := current.OpenRoot(component)
-			current.Close()
-			if openErr != nil {
-				return nil, "", openErr
-			}
-			current = next
-		}
-	}
-	return current, path.Base(filename), nil
+	return dir, name, err
 }
 
 func (s *Store) initialize(create bool) error {
@@ -290,52 +265,19 @@ func (s *Store) load(id string) (*Item, error) {
 func (s *Store) Peek(id string) (*Item, error) { return s.load(id) }
 
 func (s *Store) checksum(filename string) (string, os.FileInfo, error) {
-	directory, name, err := safeParent(s.root, filename)
-	if err != nil {
-		return "", nil, err
+	digest, info, err := safefile.Checksum(s.root, filename)
+	switch {
+	case errors.Is(err, safefile.ErrInvalid):
+		err = ErrInvalid
+	case errors.Is(err, safefile.ErrChanged):
+		err = ErrUncertain
 	}
-	defer directory.Close()
-	info, err := directory.Lstat(name)
-	if err != nil {
-		return "", nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return "", nil, ErrInvalid
-	}
-	f, err := directory.Open(name)
-	if err != nil {
-		return "", nil, err
-	}
-	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil || !os.SameFile(info, opened) {
-		return "", nil, ErrUncertain
-	}
-	hash := sha256.New()
-	if _, err = io.Copy(hash, f); err != nil {
-		return "", nil, err
-	}
-	if runtime.GOOS != "windows" {
-		if err = f.Sync(); err != nil {
-			return "", nil, err
-		}
-	}
-	after, err := directory.Lstat(name)
-	if err != nil || !os.SameFile(info, after) || info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) {
-		return "", nil, ErrUncertain
-	}
-	return hex.EncodeToString(hash.Sum(nil)), info, nil
+	return digest, info, err
 }
 
 func (s *Store) matches(filename string, item *Item) bool {
 	checksum, info, err := s.checksum(filename)
 	return err == nil && info.Size() == item.Size && checksum == item.SHA256
-}
-
-func (s *Store) sameSnapshot(filename string, before os.FileInfo) bool {
-	after, err := s.root.Lstat(filename)
-	return err == nil && before != nil && after.Mode().IsRegular() && os.SameFile(before, after) &&
-		before.Size() == after.Size() && before.ModTime().Equal(after.ModTime())
 }
 
 func (s *Store) requireReconciliation(item *Item, code string) (*Item, error) {
@@ -387,13 +329,16 @@ func (s *Store) Get(id string) (*Item, error) {
 	return item, s.settleRestoreAttempt(item)
 }
 
-func (s *Store) Trash(item Item) (*Item, error) {
+func (s *Store) Trash(item Item) (*Item, error) { return s.TrashExpected(item, "") }
+
+// TrashExpected binds the previewed file to the durable operation, including retries.
+func (s *Store) TrashExpected(item Item, expected string) (*Item, error) {
 	if !ValidID(item.OperationID) || !validFile(item.OriginalPath) {
 		return nil, ErrInvalid
 	}
 	existing, err := s.Get(item.OperationID)
 	if err == nil {
-		if existing.OriginalPath != item.OriginalPath || existing.ActorID != item.ActorID || existing.Actor != item.Actor || existing.Source != item.Source {
+		if (expected != "" && expected != existing.SHA256) || existing.OriginalPath != item.OriginalPath || existing.ActorID != item.ActorID || existing.Actor != item.Actor || existing.Source != item.Source {
 			return nil, ErrConflict
 		}
 		return existing, nil
@@ -404,6 +349,9 @@ func (s *Store) Trash(item Item) (*Item, error) {
 	checksum, info, err := s.checksum(item.OriginalPath)
 	if err != nil {
 		return nil, err
+	}
+	if expected != "" && expected != checksum {
+		return nil, ErrConflict
 	}
 	if err = s.initialize(true); err != nil {
 		return nil, err
@@ -418,6 +366,9 @@ func (s *Store) Trash(item Item) (*Item, error) {
 	item.SourceKey, item.Name, item.CreatedAt = s.key, path.Base(item.OriginalPath), time.Now().UTC()
 	if err = s.save(&item); err != nil {
 		return nil, err
+	}
+	if expected != "" && !safefile.SameSnapshot(s.root, item.OriginalPath, info) {
+		return s.requireReconciliation(&item, "source_changed")
 	}
 	if err = s.move(s.root, item.OriginalPath, contentPath(item.OperationID)); err != nil {
 		// An interrupted portable unlink may already have linked the data. Leave
@@ -434,7 +385,7 @@ func (s *Store) Trash(item Item) (*Item, error) {
 	if err = s.syncMove(item.OriginalPath, contentPath(item.OperationID)); err != nil {
 		return nil, ErrUncertain
 	}
-	if !s.sameSnapshot(contentPath(item.OperationID), info) {
+	if !safefile.SameSnapshot(s.root, contentPath(item.OperationID), info) {
 		return s.requireReconciliation(&item, "source_changed")
 	}
 	item.State = "trashed"
@@ -508,7 +459,7 @@ func (s *Store) Restore(id, restoreID, destination string, actorID uint, actor s
 	if err = s.syncMove(contentPath(id), destination); err != nil {
 		return nil, ErrUncertain
 	}
-	if !s.sameSnapshot(destination, payloadInfo) {
+	if !safefile.SameSnapshot(s.root, destination, payloadInfo) {
 		return s.requireReconciliation(item, "source_changed")
 	}
 	item.State = "restored"

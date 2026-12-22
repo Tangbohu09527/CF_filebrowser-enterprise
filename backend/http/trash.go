@@ -95,7 +95,14 @@ func trashStatus(err error) (int, error) {
 
 // No admin bypass: permissions already contain the user/token intersection.
 func trashScope(user *users.User, source string, mutate bool) (*indexing.Index, string, error) {
-	if user == nil || !user.Permissions.Delete || source == "" || store == nil || store.Access == nil {
+	if user == nil || !user.Permissions.Delete {
+		return nil, "", os.ErrPermission
+	}
+	return fileSourceScope(user, source, mutate)
+}
+
+func fileSourceScope(user *users.User, source string, mutate bool) (*indexing.Index, string, error) {
+	if user == nil || source == "" || store == nil || store.Access == nil {
 		return nil, "", os.ErrPermission
 	}
 	idx := indexing.GetIndex(source)
@@ -193,13 +200,23 @@ func trashPostHandler(w http.ResponseWriter, r *http.Request, d *requestContext)
 	if err != nil || !trash.ValidID(request.OperationID) {
 		return http.StatusBadRequest, trash.ErrInvalid
 	}
-	idx, scope, err := trashScope(d.user, request.Source, true)
+	idx, scope, err := recycleScope(d, request.Source, true)
 	if err != nil {
 		return trashStatus(err)
 	}
 	filename, err := trashRelativePath(idx, scope, request.Path, d.user)
 	if err != nil {
 		return trashStatus(err)
+	}
+	var expected string
+	if d.organize {
+		if !fileActionAllowed(d, idx, filename) {
+			return http.StatusForbidden, os.ErrPermission
+		}
+		expected = expectedDigest(r)
+		if expected == "" || request.RestoreOperationID != "" || d.changeID == "" {
+			return http.StatusBadRequest, trash.ErrInvalid
+		}
 	}
 	s, err := trash.Open(idx.Path)
 	if err != nil {
@@ -209,7 +226,7 @@ func trashPostHandler(w http.ResponseWriter, r *http.Request, d *requestContext)
 	var item *trash.Item
 	perform := func() error {
 		var e error
-		item, e = s.Trash(trash.Item{OperationID: request.OperationID, Source: request.Source, OriginalPath: filename, ActorID: d.user.ID, Actor: d.user.Username})
+		item, e = s.TrashExpected(trash.Item{OperationID: request.OperationID, Source: request.Source, OriginalPath: filename, ActorID: d.user.ID, Actor: d.user.Username}, expected)
 		return e
 	}
 	if _, peekErr := s.Peek(request.OperationID); peekErr == nil {
@@ -244,7 +261,7 @@ func trashGetHandler(w http.ResponseWriter, r *http.Request, d *requestContext) 
 	if d.user == nil || !d.user.Permissions.Browse {
 		return http.StatusForbidden, os.ErrPermission
 	}
-	idx, scope, err := trashScope(d.user, r.URL.Query().Get("source"), false)
+	idx, scope, err := recycleScope(d, r.URL.Query().Get("source"), false)
 	if err != nil {
 		return trashStatus(err)
 	}
@@ -259,6 +276,9 @@ func trashGetHandler(w http.ResponseWriter, r *http.Request, d *requestContext) 
 	}
 	if err = trashAuthorizeItem(d.user, idx, scope, item); err != nil {
 		return trashStatus(err)
+	}
+	if d.organize && (r.URL.Query().Has("restore_operation_id") || !fileActionAllowed(d, idx, item.OriginalPath)) {
+		return http.StatusForbidden, os.ErrPermission
 	}
 	item, err = s.Get(item.OperationID)
 	if err != nil {

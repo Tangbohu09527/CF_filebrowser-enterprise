@@ -363,6 +363,34 @@ func (s *Storage) PermittedFresh(sourcePath, indexPath, username string) bool {
 	return s.permittedLocked(sourcePath, indexPath, username)
 }
 
+// PermittedFileAction requires an explicit directory grant to this service user.
+// A browsable root or an open-by-default source is never a write/share grant.
+func (s *Storage) PermittedFileAction(sourcePath, filename, username string) bool {
+	if username == "" || utils.IsReservedStoragePath(sourcePath) || utils.IsReservedStoragePath(filename) {
+		return false
+	}
+	s.mux.RLock()
+	defer s.mux.RUnlock()
+	target := utils.AddTrailingSlashIfNotExists("/" + strings.TrimLeft(filename, "/"))
+	if !s.permittedLocked(sourcePath, target, username) {
+		return false
+	}
+	parent := utils.GetParentDirectoryPath(target)
+	for parent != "" && parent != "/" {
+		key := utils.AddTrailingSlashIfNotExists(parent)
+		if !s.permittedLocked(sourcePath, key, username) {
+			return false
+		}
+		if rule := s.AllRules[sourcePath][key]; rule != nil {
+			if _, explicit := rule.Allow.Users[username]; explicit {
+				return true
+			}
+		}
+		parent = utils.GetParentDirectoryPath(parent)
+	}
+	return false
+}
+
 // ReadScopeStamp invalidates a change checkpoint when a nested ACL, the
 // reader's membership, or the effective root changes. No rule paths leave
 // the service and no filesystem scan or cached permission decision is used.

@@ -31,24 +31,25 @@ import (
 )
 
 type requestContext struct {
-	changeOrigin   auditdb.Origin
-	auditAttempted bool
-	changeID       string
-	user           *users.User
-	shareUser      *users.User
-	shareAccess    publicShareAccess
-	shareQuery     url.Values
-	shareRoute     publicShareRoute
-	shareScope     string
-	shareTargets   []publicShareTarget
-	shareArchive   []publicShareArchiveEntry
-	fileInfo       iteminfo.ExtendedFileInfo
-	token          string
-	share          *share.Link
-	ctx            context.Context
-	MaxBandwidth   int
-	Data           interface{}
-	IndexPath      string
+	organize, directShare bool
+	changeOrigin          auditdb.Origin
+	auditAttempted        bool
+	changeID              string
+	user                  *users.User
+	shareUser             *users.User
+	shareAccess           publicShareAccess
+	shareQuery            url.Values
+	shareRoute            publicShareRoute
+	shareScope            string
+	shareTargets          []publicShareTarget
+	shareArchive          []publicShareArchiveEntry
+	fileInfo              iteminfo.ExtendedFileInfo
+	token                 string
+	share                 *share.Link
+	ctx                   context.Context
+	MaxBandwidth          int
+	Data                  interface{}
+	IndexPath             string
 }
 
 type HttpResponse struct {
@@ -567,6 +568,13 @@ func withHashFileHelper(fn handleFunc) handleFunc {
 			return http.StatusNotFound, fmt.Errorf("user for share no longer exists")
 		}
 		data.shareAccess = calculatePublicShareAccess(link, data.shareUser)
+		if link.DownloadSHA256 != "" {
+			if !route.read || route.targetMode != publicShareTargetFiles ||
+				!data.shareUser.RestrictedFileAccount() || !data.shareUser.Permissions.ShareDirect ||
+				!verifiedDirectDownload(data.shareUser, source.Name, link.Path, link.DownloadSHA256) {
+				return http.StatusForbidden, fmt.Errorf("direct download unavailable")
+			}
+		}
 		if link.ShareType == "upload" && route.uploadInitializationProbe && r.Header.Get("Range") == "" {
 			if _, pathErr := cleanPublicShareRelativePath(inputPath); pathErr != nil {
 				return http.StatusForbidden, fmt.Errorf("public share access denied")
@@ -1016,6 +1024,14 @@ func withUserHelper(fn handleFunc) handleFunc {
 				}
 				requestUser := *data.user
 				requestUser.Permissions = users.IntersectPermissions(data.user.Permissions, tokenPermissions)
+				// Narrow actions require the persisted, explicitly named v4 grant.
+				// Account permissions alone (including browser and minimal tokens) never suffice.
+				if tk.Name != "" && stored && storedToken.Name == tk.Name && storedToken.Token == data.token &&
+					storedToken.Permissions == tokenPermissions && data.user.RestrictedFileAccount() &&
+					tokenPermissions.RestrictedReader() && !tokenPermissions.Api {
+					data.organize = requestUser.Permissions.FileOrganize
+					data.directShare = requestUser.Permissions.ShareDirect
+				}
 				data.user = &requestUser
 			}
 		}

@@ -71,16 +71,37 @@ type MinimalAuthToken struct {
 }
 
 type Permissions struct {
-	Api      bool `json:"api"`      // allow api access
-	Admin    bool `json:"admin"`    // allow admin access
-	Modify   bool `json:"modify"`   // allow modifying files
-	Share    bool `json:"share"`    // allow sharing files
-	Realtime bool `json:"realtime"` // allow realtime updates
-	Delete   bool `json:"delete"`   // allow deleting files
-	Create   bool `json:"create"`   // allow creating or uploading files
-	Browse   bool `json:"browse"`   // allow browsing files and directories
-	Preview  bool `json:"preview"`  // allow previewing file contents
-	Download bool `json:"download"` // allow downloading files
+	Api          bool `json:"api"`          // allow api access
+	Admin        bool `json:"admin"`        // allow admin access
+	Modify       bool `json:"modify"`       // allow modifying files
+	Share        bool `json:"share"`        // allow sharing files
+	Realtime     bool `json:"realtime"`     // allow realtime updates
+	Delete       bool `json:"delete"`       // allow deleting files
+	Create       bool `json:"create"`       // allow creating or uploading files
+	Browse       bool `json:"browse"`       // allow browsing files and directories
+	Preview      bool `json:"preview"`      // allow previewing file contents
+	Download     bool `json:"download"`     // allow downloading files
+	FileOrganize bool `json:"fileOrganize"` // add or relocate one verified file, recycle only
+	ShareDirect  bool `json:"shareDirect"`  // single-file, download-only link
+}
+
+func (p Permissions) HasFileActions() bool { return p.FileOrganize || p.ShareDirect }
+
+// The dedicated account keeps API-key management. Its scoped client must not.
+func (p Permissions) RestrictedReader() bool {
+	return p.Browse && p.Download && !p.Admin && !p.Create && !p.Modify && !p.Delete && !p.Share
+}
+
+func (u *User) RestrictedFileAccount() bool {
+	return u.StrictScopes && len(u.Scopes) == 1 && u.Scopes[0].Name != "" &&
+		u.Scopes[0].Scope != "" && u.Permissions.RestrictedReader() && u.Permissions.Api
+}
+
+func (u *User) ValidateFileActions() error {
+	if u.Permissions.HasFileActions() && !u.RestrictedFileAccount() {
+		return fmt.Errorf("file actions require strict scope on one source, browse, download and API without admin, create, modify, delete or share")
+	}
+	return nil
 }
 
 // NormalizeLegacyPermissions applies the read permissions that predate versioned permission snapshots.
@@ -93,16 +114,18 @@ func NormalizeLegacyPermissions(permissions Permissions) Permissions {
 // IntersectPermissions caps granted permissions by the account's current permissions.
 func IntersectPermissions(current, granted Permissions) Permissions {
 	return Permissions{
-		Api:      current.Api && granted.Api,
-		Admin:    current.Admin && granted.Admin,
-		Modify:   current.Modify && granted.Modify,
-		Share:    current.Share && granted.Share,
-		Realtime: current.Realtime && granted.Realtime,
-		Delete:   current.Delete && granted.Delete,
-		Create:   current.Create && granted.Create,
-		Browse:   current.Browse && granted.Browse,
-		Preview:  current.Preview && granted.Preview,
-		Download: current.Download && granted.Download,
+		Api:          current.Api && granted.Api,
+		Admin:        current.Admin && granted.Admin,
+		Modify:       current.Modify && granted.Modify,
+		Share:        current.Share && granted.Share,
+		Realtime:     current.Realtime && granted.Realtime,
+		Delete:       current.Delete && granted.Delete,
+		Create:       current.Create && granted.Create,
+		Browse:       current.Browse && granted.Browse,
+		Preview:      current.Preview && granted.Preview,
+		Download:     current.Download && granted.Download,
+		FileOrganize: current.FileOrganize && granted.FileOrganize,
+		ShareDirect:  current.ShareDirect && granted.ShareDirect,
 	}
 }
 

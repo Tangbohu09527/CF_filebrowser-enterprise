@@ -134,7 +134,8 @@
           <option value="jwt">JWT</option> <!-- eslint-disable-line @intlify/vue-i18n/no-raw-text -->
         </select>
       </div>
-      <permissions v-if="stateUser.permissions.admin" :permissions="user.permissions" />
+      <permissions v-if="stateUser.permissions.admin" :permissions="user.permissions"
+        :strict-scope="user.strictScopes === true && selectedSources.length === 1" />
     </div>
   </div>
 
