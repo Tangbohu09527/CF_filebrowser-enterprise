@@ -347,8 +347,8 @@ func (s *Storage) UpdateShares(oldSource, oldPath, newSource, newPath string) (i
 		if l == nil || l.Source != oldSource {
 			continue
 		}
-		pos := strings.Index(utils.AddTrailingSlashIfNotExists(l.Path), oldPath)
-		if pos < 0 {
+		// A historical copy can repeat the entire live path under another root.
+		if !strings.HasPrefix(utils.AddTrailingSlashIfNotExists(l.Path), oldPath) {
 			continue
 		}
 

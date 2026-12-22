@@ -14,6 +14,7 @@ import (
 
 	"github.com/gtsteffaniak/filebrowser/backend/auth"
 	"github.com/gtsteffaniak/filebrowser/backend/common/settings"
+	dbshare "github.com/gtsteffaniak/filebrowser/backend/database/share"
 	"github.com/gtsteffaniak/filebrowser/backend/database/users"
 	"github.com/gtsteffaniak/filebrowser/backend/indexing"
 )
@@ -172,6 +173,58 @@ func TestOrganizerTokenIntersection(t *testing.T) {
 	f.grant(t, true, false)
 	verify(f.both, true, false)
 	f.request(t, f.both, "GET", "/share/direct"+orgFile, "", fileVersion(orgBody), 403)
+}
+
+func TestOrganizerCopyFromReadOnlyFolder(t *testing.T) {
+	f := newOrganizerFixture(t)
+	inbox := filepath.Join(f.dir, "inbox")
+	if err := os.Mkdir(inbox, 0755); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(inbox, "sample.txt")
+	if err := os.WriteFile(src, []byte(orgBody), 0644); err != nil {
+		t.Fatal(err)
+	}
+	transfer := func(action, dst string, status int) {
+		t.Helper()
+		msg := fmt.Sprintf(`{"action":%q,"items":[{"fromSource":"source1","toSource":"source1","fromPath":"/inbox/sample.txt","toPath":%q}]}`, action, dst)
+		f.request(t, f.write, "PATCH", "/resources", msg, fileVersion(orgBody), status)
+	}
+	transfer("move", "/public/moved.txt", 403)
+	transfer("copy", "/inbox/not-allowed.txt", 403)
+	transfer("copy", "/public/duplicate.txt", 200)
+	for _, filename := range []string{src, filepath.Join(f.dir, "public", "duplicate.txt")} {
+		if raw, err := os.ReadFile(filename); err != nil || string(raw) != orgBody {
+			t.Fatal("copy did not preserve the source and destination")
+		}
+	}
+	if err := store.Access.DenyUser(f.dir, "/inbox", f.user.Username); err != nil {
+		t.Fatal(err)
+	}
+	transfer("copy", "/public/restricted.txt", 403)
+}
+
+func TestOrganizerMovePreservesSeparateShareForHistoricalCopy(t *testing.T) {
+	f := newOrganizerFixture(t)
+	const old = "/public/sample.txt"
+	const history = "/history" + old
+	for id, filename := range map[string]string{"current": old, "previous": history} {
+		link := &dbshare.Link{
+			Hash: id, UserID: f.user.ID,
+			CommonShare: dbshare.CommonShare{Source: f.dir, Path: filename, QuickDownload: true},
+		}
+		if err := store.Share.Save(link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const body = `{"action":"rename","items":[{"fromSource":"source1","toSource":"source1","fromPath":"/public/sample.txt","toPath":"/public/document.txt"}]}`
+	f.request(t, f.write, "PATCH", "/resources", body, fileVersion(orgBody), 200)
+	for id, filename := range map[string]string{"current": "/public/document.txt", "previous": history} {
+		link, err := store.Share.GetByHash(id)
+		if err != nil || strings.TrimSuffix(link.Path, "/") != filename {
+			t.Fatal("wrong target for", id)
+		}
+	}
 }
 
 func TestOrganizerMaterialFiles(t *testing.T) {

@@ -93,16 +93,26 @@ type actionTarget struct {
 }
 
 func actionPath(d *requestContext, source, requested string) (actionTarget, error) {
+	target, err := readableTarget(d, source, requested)
+	if err != nil {
+		return actionTarget{}, err
+	}
+	return target, target.check(d)
+}
+
+// A copy only reads the existing file. Validate the same source, scope and
+// live read ACL, without requiring permission to change the source directory.
+func readableTarget(d *requestContext, source, requested string) (actionTarget, error) {
 	idx, scope, err := fileSourceScope(d.user, source, true)
 	if err != nil {
 		return actionTarget{}, err
 	}
+	if idx.Config.Disabled {
+		return actionTarget{}, os.ErrPermission
+	}
 	name, err := trashRelativePath(idx, scope, requested, d.user)
 	if err != nil {
 		return actionTarget{}, err
-	}
-	if !fileActionAllowed(d, idx, name) {
-		return actionTarget{}, os.ErrPermission
 	}
 	return actionTarget{idx, name}, nil
 }
@@ -203,7 +213,11 @@ func organizeTransfer(w http.ResponseWriter, r *http.Request, d *requestContext)
 	if item.ToSource != item.FromSource {
 		return http.StatusForbidden, os.ErrPermission
 	}
-	src, err := actionPath(d, item.FromSource, item.FromPath)
+	sourceTarget := actionPath
+	if req.Action == "copy" {
+		sourceTarget = readableTarget
+	}
+	src, err := sourceTarget(d, item.FromSource, item.FromPath)
 	if err != nil {
 		return fileActionStatus(err)
 	}
@@ -228,8 +242,12 @@ func organizeTransfer(w http.ResponseWriter, r *http.Request, d *requestContext)
 		}
 		defer root.Close()
 		moveErr := safefile.Transfer(root, src.name, dst.name, expected, req.Action == "copy", fileutils.EffectiveFilePerm(), func() error {
-			if checkErr := src.check(d); checkErr != nil {
+			current, checkErr := sourceTarget(d, item.FromSource, item.FromPath)
+			if checkErr != nil {
 				return checkErr
+			}
+			if current != src {
+				return os.ErrPermission
 			}
 			return dst.check(d)
 		})
