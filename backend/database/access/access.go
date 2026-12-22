@@ -1,6 +1,7 @@
 package access
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -359,6 +360,29 @@ func (s *Storage) PermittedFresh(sourcePath, indexPath, username string) bool {
 	s.mux.RLock()
 	defer s.mux.RUnlock()
 
+	return s.permittedLocked(sourcePath, indexPath, username)
+}
+
+// ReadScopeStamp invalidates a change checkpoint when a nested ACL, the
+// reader's membership, or the effective root changes. No rule paths leave
+// the service and no filesystem scan or cached permission decision is used.
+func (s *Storage) ReadScopeStamp(sourcePath, root, username string) string {
+	s.mux.RLock()
+	defer s.mux.RUnlock()
+
+	root = utils.AddTrailingSlashIfNotExists(root)
+	access := map[string]bool{root: s.permittedLocked(sourcePath, root, username)}
+	for p := range s.AllRules[sourcePath] {
+		if strings.HasPrefix(p, root) {
+			access[p] = s.permittedLocked(sourcePath, p, username)
+		}
+	}
+	raw, _ := json.Marshal([]any{sourcePath, username, access})
+	return fmt.Sprintf("%x", sha256.Sum256(raw))
+}
+
+// Caller holds s.mux and has normalized the virtual path.
+func (s *Storage) permittedLocked(sourcePath, indexPath, username string) bool {
 	var rulesFound []*AccessRule
 	rulesBySource := s.AllRules[sourcePath]
 	currentPath := indexPath

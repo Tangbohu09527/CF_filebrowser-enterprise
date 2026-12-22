@@ -509,7 +509,7 @@ func archiveCreateHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 		}
 	}
 
-	createErr := auditMutation(d, "archive.create", req.ToSource, fullDestFile, "", "", "", func() error {
+	createErr := auditMutation(d, "archive.create", destSource, fullDestFile, "", "", "", func() error {
 		file, e := os.OpenFile(destFileReal, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, fileutils.EffectiveFilePerm())
 		if e != nil {
 			return e

@@ -39,6 +39,7 @@ type auditQueryResponse struct {
 }
 
 type auditQueryItem struct {
+	OperationID  string             `json:"operationId,omitempty"`
 	TimestampUTC time.Time          `json:"timestampUtc"`
 	RequestID    string             `json:"requestId"`
 	UserID       *uint              `json:"userId,omitempty"`
@@ -302,6 +303,7 @@ func signAuditCursor(key []byte, encodedPayload string) []byte {
 
 func newAuditQueryItem(event auditdb.Event) auditQueryItem {
 	item := auditQueryItem{
+		OperationID:          event.OperationID,
 		TimestampUTC:         event.TimestampUTC,
 		RequestID:            event.RequestID,
 		Username:             event.Username,

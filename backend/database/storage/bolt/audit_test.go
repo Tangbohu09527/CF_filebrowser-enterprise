@@ -135,7 +135,7 @@ func TestAuditAppendTerminalPersistsAndIndexes(t *testing.T) {
 		{bucket: auditIndexSourceBucket, value: stored.Source},
 		{bucket: auditIndexResultBucket, value: string(stored.Result)},
 	}
-	if err := db.Bolt.View(func(tx *bbolt.Tx) error {
+	if viewErr := db.Bolt.View(func(tx *bbolt.Tx) error {
 		for _, index := range indexes {
 			bucket := tx.Bucket(index.bucket)
 			if bucket == nil {
@@ -147,8 +147,8 @@ func TestAuditAppendTerminalPersistsAndIndexes(t *testing.T) {
 			}
 		}
 		return nil
-	}); err != nil {
-		t.Fatalf("verify event indexes: %v", err)
+	}); viewErr != nil {
+		t.Fatalf("verify event indexes: %v", viewErr)
 	}
 
 	closeAuditTestDB(t, db)
@@ -247,13 +247,13 @@ func TestAuditPendingPersistsAndFinalizesAtomically(t *testing.T) {
 	if finalized.Metadata.DurationMs == nil || *finalized.Metadata.DurationMs != 50 {
 		t.Fatal("finalization did not merge final metadata")
 	}
-	if err := db.Bolt.View(func(tx *bbolt.Tx) error {
+	if viewErr := db.Bolt.View(func(tx *bbolt.Tx) error {
 		if value := tx.Bucket(auditPendingBucket).Get([]byte(pending.RequestID)); value != nil {
 			return errors.New("pending event remains after finalization")
 		}
 		return nil
-	}); err != nil {
-		t.Fatal(err)
+	}); viewErr != nil {
+		t.Fatal(viewErr)
 	}
 
 	repeated, err := store.Finalize(pending.RequestID, auditdb.Finalization{Result: auditdb.ResultSuccess})
@@ -354,13 +354,13 @@ func TestAuditEventKeyCollisionDoesNotOverwrite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("append first event: %v", err)
 	}
-	if err := db.Bolt.Update(func(tx *bbolt.Tx) error {
+	if resetErr := db.Bolt.Update(func(tx *bbolt.Tx) error {
 		return tx.Bucket(auditEventsBucket).SetSequence(0)
-	}); err != nil {
-		t.Fatalf("reset event sequence: %v", err)
+	}); resetErr != nil {
+		t.Fatalf("reset event sequence: %v", resetErr)
 	}
 
-	if _, err := store.AppendTerminal(terminalAuditEvent("request-collision-second", timestamp)); err == nil {
+	if _, collisionErr := store.AppendTerminal(terminalAuditEvent("request-collision-second", timestamp)); collisionErr == nil {
 		t.Fatal("event key collision overwrote an existing event")
 	}
 	preserved, err := store.GetByID(first.ID)
@@ -397,12 +397,12 @@ func TestAuditLookupFailsClosedOnCorruptPrimaryIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode second event ID: %v", err)
 	}
-	if err := db.Bolt.Update(func(tx *bbolt.Tx) error {
+	if corruptErr := db.Bolt.Update(func(tx *bbolt.Tx) error {
 		return tx.Bucket(auditRequestIDsBucket).Put([]byte(first.RequestID), secondKey)
-	}); err != nil {
-		t.Fatalf("corrupt request ID index: %v", err)
+	}); corruptErr != nil {
+		t.Fatalf("corrupt request ID index: %v", corruptErr)
 	}
-	if _, err := store.GetByRequestID(first.RequestID); err == nil {
+	if _, lookupErr := store.GetByRequestID(first.RequestID); lookupErr == nil {
 		t.Fatal("lookup accepted a request ID index pointing to another event")
 	}
 

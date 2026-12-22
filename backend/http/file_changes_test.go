@@ -2,13 +2,16 @@ package http
 
 import (
 	"encoding/json"
-	"github.com/gtsteffaniak/filebrowser/backend/common/settings"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gtsteffaniak/filebrowser/backend/common/settings"
+	auditdb "github.com/gtsteffaniak/filebrowser/backend/database/audit"
+	dbshare "github.com/gtsteffaniak/filebrowser/backend/database/share"
 	"github.com/gtsteffaniak/filebrowser/backend/database/users"
 	"github.com/gtsteffaniak/filebrowser/backend/preview"
 )
@@ -157,5 +160,220 @@ func TestMoveIncludesOnlyAuthorizedCounterpartOfSelectedDirectory(t *testing.T) 
 	}
 	if items := read(query + "&related_root=/archive-report.txt"); len(items) != 1 || items[0].Target != "" {
 		t.Fatal(items)
+	}
+}
+
+func TestChangeFeedFrozenWindowAndFilteredPages(t *testing.T) {
+	_, u, _ := createTrashFixture(t)
+	t.Setenv("FILEBROWSER_KNOWLEDGE_READER", u.Username)
+	ctx := &requestContext{user: u}
+	appendAction := func(action, p string) {
+		t.Helper()
+		if err := auditMutation(ctx, auditdb.Action(action), "source1", p, "", "", "", func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 200 {
+		appendAction("file.upload", "/elsewhere/image.jpg")
+	}
+	appendAction("file.mkdir", "/public/photos")
+	appendAction("file.download", "/public/private-download")
+	appendAction("file.upload", "/public/chosen")
+	appendAction("file.modify", "/public/later")
+
+	type entry struct {
+		Action    string    `json:"action"`
+		Cursor    uint64    `json:"cursor"`
+		Timestamp time.Time `json:"timestamp"`
+		Path      string    `json:"path"`
+	}
+	type changes struct {
+		Items   []entry `json:"items"`
+		Cursor  uint64  `json:"cursor"`
+		HasMore bool    `json:"has_more"`
+	}
+	url := "/api/changes?source=source1&root=/public"
+	read := func(suffix string, want int) changes {
+		t.Helper()
+		status, body := callTrash(t, u, fileChangesHandler, "GET", url+suffix, "", nil)
+		var page changes
+		if status != want || (want == 200 && json.Unmarshal([]byte(body), &page) != nil) {
+			t.Fatalf("read %s got %d, %s", suffix, status, body)
+		}
+		if strings.Contains(body, "elsewhere") || strings.Contains(body, u.Username) {
+			t.Fatal("reader received details outside its scope")
+		}
+		return page
+	}
+	first := read("&after=0&until=203", 200)
+	if len(first.Items) != 0 || first.Cursor != 200 || !first.HasMore {
+		t.Fatal(first)
+	}
+	last := read("&after=200&until=203", 200)
+	if last.Cursor != 203 || last.HasMore || len(last.Items) != 2 || last.Items[0].Cursor != 201 ||
+		last.Items[1].Cursor != 203 || last.Items[1].Timestamp.IsZero() || last.Items[1].Path != "/public/chosen" {
+		t.Fatalf("unexpected fixed window %+v", last)
+	}
+	next := read("&after=203", 200)
+	if len(next.Items) != 1 || next.Items[0].Path != "/public/later" || next.Cursor != 204 {
+		t.Fatal(next)
+	}
+	read("&after=201&until=205", http.StatusConflict)
+	read("&after=201&until=200", http.StatusConflict)
+	read("&after=1&until=bad", http.StatusBadRequest)
+	read("&after=1&until=2&until=3", http.StatusBadRequest)
+	equal := read("&after=200&until=200", 200)
+	if len(equal.Items) != 0 || equal.HasMore || equal.Cursor != 200 {
+		t.Fatal(equal)
+	}
+}
+
+func TestOperationCorrelationDoesNotGrantAccessOrChangeResults(t *testing.T) {
+	if preview.GetService() == nil {
+		if err := preview.StartPreviewGenerator(1, t.TempDir()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	source, _, _ := createTrashFixture(t)
+	previous, global := config.Auth, settings.Config.Auth
+	t.Cleanup(func() { config.Auth = previous; settings.Config.Auth = global })
+	settings.Config.Auth.Key = "synthetic-file-change-operation"
+	config.Auth.Key = settings.Config.Auth.Key
+	config.Auth.Methods.NoAuth = false
+	writer := saveAPITokenTestUser(t, "business-tool", source, users.Permissions{Api: true, Browse: true, Create: true, Modify: true})
+	reader := saveAPITokenTestUser(t, "business-reader", source, users.Permissions{Browse: true, Download: true})
+	t.Setenv("FILEBROWSER_KNOWLEDGE_READER", reader.Username)
+	token, _ := issuePermissionContractToken(t, writer, "upload-audit", "browse,create,modify")
+	readonly, _ := issuePermissionContractToken(t, writer, "read-audit", "browse")
+	post := func(header, auth, filename string, want int) {
+		t.Helper()
+		request := httptest.NewRequest("POST", "/api/resources?source=source1&path=/public/"+filename, strings.NewReader("upload"))
+		request.Header.Set("Authorization", "Bearer "+auth)
+		request.Header.Set("X-CF-Operation", header)
+		w := httptest.NewRecorder()
+		withUser(auditRejected("file.upload", resourcePostHandler))(w, request)
+		if w.Code != want {
+			t.Fatalf("upload got %d want %d", w.Code, want)
+		}
+	}
+	op := strings.Repeat("c", 64)
+	post(op, readonly, "denied", http.StatusForbidden)
+	post(op, token, "ok", http.StatusOK)
+	post("invalid-value", token, "second", http.StatusOK)
+	status, body := callTrash(t, reader, fileChangesHandler, "GET", "/api/changes?root=/public&source=source1&after=0", "", nil)
+	if status != 200 || strings.Count(body, op) != 1 || strings.Contains(body, "invalid-value") ||
+		strings.Contains(body, "denied") || strings.Contains(body, writer.Username) || !strings.Contains(body, "second") {
+		t.Fatal(status, body)
+	}
+	events, err := store.Audit.ListTerminal(10)
+	if err != nil || len(events) != 3 || events[0].Result != auditdb.ResultDenied || events[0].Path != "/public/denied" {
+		t.Fatal("admin cannot distinguish denied upload", err, len(events))
+	}
+}
+
+func TestChangeFeedArchiveWithoutExplicitSourceAndOtherUploadEntrypoints(t *testing.T) {
+	source, _, _ := createTrashFixture(t)
+	if preview.GetService() == nil {
+		if err := preview.StartPreviewGenerator(1, t.TempDir()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writer := saveAPITokenTestUser(t, "authorized-employee", source, users.Permissions{Browse: true, Create: true, Modify: true, Download: true})
+	user := saveAPITokenTestUser(t, "journal-reader", source, users.Permissions{Browse: true, Download: true})
+	t.Setenv("FILEBROWSER_KNOWLEDGE_READER", user.Username)
+	config.Server.BaseURL = "/"
+	shared := &dbshare.Link{
+		Hash: "synthetic-upload", UserID: writer.ID,
+		CommonShare: dbshare.CommonShare{Source: source, Path: "/public", ShareType: "upload", AllowCreate: true},
+	}
+	if err := store.Share.Save(shared); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /resources", withHashFile(publicUploadHandler))
+	web := httptest.NewRecorder()
+	mux.ServeHTTP(web, httptest.NewRequest("POST", "/resources?hash=synthetic-upload&path=/photo.txt", strings.NewReader("photo")))
+	if web.Code != 200 {
+		t.Fatal("share upload", web.Code)
+	}
+
+	// Keep the existing WebDAV write-permission requirement. The uploader
+	// has no Delete right and must not gain it through this route.
+	ctx := &requestContext{user: writer}
+	dav := httptest.NewRequest("PUT", "/dav/source1/public/copy.txt", strings.NewReader("from network share"))
+	dav.SetPathValue("source", "source1")
+	dav.SetPathValue("path", "/public/copy.txt")
+	res := httptest.NewRecorder()
+	if code, _ := webDAVHandler(res, dav, ctx); code != http.StatusForbidden {
+		t.Fatalf("insufficient WebDAV permissions returned %d", code)
+	}
+	davWriter := saveAPITokenTestUser(t, "dav-user", source, users.Permissions{Browse: true, Create: true, Modify: true, Delete: true, Download: true})
+	ctx = &requestContext{user: davWriter}
+	res = httptest.NewRecorder()
+	if code, err := webDAVHandler(res, dav, ctx); err != nil || code >= 400 || res.Code >= 400 {
+		t.Fatal("WebDAV upload", code, res.Code, err)
+	}
+
+	edit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("verified correction")) // loopback OnlyOffice document
+	}))
+	defer edit.Close()
+	config.Integrations.OnlyOffice.Url = edit.URL
+	info := &OnlyOfficeCallback{Status: onlyOfficeStatusForceSaveWhileDocumentStillOpen, URL: edit.URL + "/file"}
+	req := httptest.NewRequest(http.MethodPost, "/?source=source1&path=/public/sample.txt", nil)
+	res = httptest.NewRecorder()
+	if _, err := processOnlyOfficeCallback(res, req, &requestContext{user: writer}, info); err != nil || !strings.Contains(res.Body.String(), `"error":0`) {
+		t.Fatal("editor callback", res.Body.String(), err)
+	}
+
+	archive := archiveCreateRequest{FromSource: "source1", Paths: []string{"/public/sample.txt"}, Destination: "/public/photos.zip"}
+	if code, body := callTrash(t, writer, archiveCreateHandler, "POST", "/api/resources/archive", "", archive); code != 200 {
+		t.Fatal("create", code, body)
+	}
+	if code, body := callTrash(t, writer, resourcePostHandler, "POST", "/api/resources?source=source1&path=/public/result&isDir=true", "", nil); code != 200 {
+		t.Fatal("mkdir", code, body)
+	}
+	extract := unarchiveRequest{FromSource: "source1", Path: "/public/photos.zip", Destination: "/public/result"}
+	if code, body := callTrash(t, writer, unarchiveHandler, "POST", "/api/resources/unarchive", "", extract); code != 200 {
+		t.Fatal("extract", code, body)
+	}
+	code, body := callTrash(t, user, fileChangesHandler, "GET", "/api/changes?source=source1&root=/public&after=0", "", nil)
+	for _, want := range []string{"file.upload", "photo.txt", "copy.txt", "onlyoffice.save", "archive.create", "file.mkdir", "archive.extract"} {
+		if code != 200 || !strings.Contains(body, want) || strings.Contains(body, shared.Hash) || strings.Contains(body, writer.Username) {
+			t.Fatal("unexpected scoped changes", want, code, body)
+		}
+	}
+}
+
+func TestChangeFeedVisibilityTracksScopeAndDoesNotExposeExcludedDirectories(t *testing.T) {
+	source, reader, _ := createTrashFixture(t)
+	t.Setenv("FILEBROWSER_KNOWLEDGE_READER", reader.Username)
+	head := func() string {
+		code, body := callTrash(t, reader, fileChangesHandler, "GET", "/api/changes?source=source1&root=/public&head=true", "", nil)
+		var response struct {
+			Visibility string `json:"visibility"`
+		}
+		if code != 200 || json.Unmarshal([]byte(body), &response) != nil || len(response.Visibility) != 64 {
+			t.Fatalf("missing directory permission identity: %d %s", code, body)
+		}
+		return response.Visibility
+	}
+	before := head()
+	if err := store.Access.DenyUser(source, "/public/private", reader.Username); err != nil {
+		t.Fatal(err)
+	}
+	if head() == before {
+		t.Fatal("a previous snapshot cannot be reused after child permission changes")
+	}
+	if err := auditMutation(&requestContext{user: reader}, "file.move", "source1", "/public/sample.txt", "source1", "/public/private/hidden.txt", "", func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	_, body := callTrash(t, reader, fileChangesHandler, "GET", "/api/changes?source=source1&root=/public&after=0", "", nil)
+	if strings.Contains(body, "hidden") || !strings.Contains(body, "sample.txt") {
+		t.Fatal(body)
+	}
+	t.Setenv("FILEBROWSER_KNOWLEDGE_READER", "")
+	if code, _ := callTrash(t, reader, fileChangesHandler, "GET", "/api/changes?source=source1&root=/public&head=true", "", nil); code != 403 {
+		t.Fatal(code)
 	}
 }

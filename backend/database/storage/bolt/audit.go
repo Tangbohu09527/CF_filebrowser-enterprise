@@ -229,8 +229,8 @@ func (store *auditBoltStore) Query(ctx context.Context, options auditdb.QueryOpt
 	if err != nil {
 		return auditdb.QueryResult{}, err
 	}
-	if err := ctx.Err(); err != nil {
-		return auditdb.QueryResult{}, err
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return auditdb.QueryResult{}, cancelErr
 	}
 
 	afterKey, err := decodeAuditQueryEventID(normalized.AfterID)
@@ -276,8 +276,8 @@ func (store *auditBoltStore) Query(ctx context.Context, options auditdb.QueryOpt
 		lastScannedID := ""
 		exhausted := false
 		for key != nil {
-			if err := ctx.Err(); err != nil {
-				return err
+			if cancelErr := ctx.Err(); cancelErr != nil {
+				return cancelErr
 			}
 
 			eventKey := key
@@ -591,8 +591,8 @@ func putTerminalEvent(tx *bbolt.Tx, event *auditdb.Event, allowPending bool) err
 		return errors.New("audit event key collision")
 	}
 	event.ID = hex.EncodeToString(eventKey)
-	if err := event.Validate(); err != nil {
-		return err
+	if validErr := event.Validate(); validErr != nil {
+		return validErr
 	}
 	data, err := json.Marshal(event)
 	if err != nil {
@@ -614,11 +614,11 @@ func putTerminalEvent(tx *bbolt.Tx, event *auditdb.Event, allowPending bool) err
 			return err
 		}
 	}
-	if err := events.Put(eventKey, data); err != nil {
-		return fmt.Errorf("persist terminal audit event: %w", err)
+	if eventErr := events.Put(eventKey, data); eventErr != nil {
+		return fmt.Errorf("persist terminal audit event: %w", eventErr)
 	}
-	if err := requestIDs.Put(requestKey, eventKey); err != nil {
-		return fmt.Errorf("persist audit request ID index: %w", err)
+	if indexErr := requestIDs.Put(requestKey, eventKey); indexErr != nil {
+		return fmt.Errorf("persist audit request ID index: %w", indexErr)
 	}
 	indexes := []struct {
 		bucket []byte
@@ -759,7 +759,7 @@ func auditActorIndexValues(event auditdb.Event) []string {
 }
 
 // Changes reads in commit order. Wall clock adjustments never reorder a consumer's checkpoint.
-func (store *auditBoltStore) Changes(ctx context.Context, after uint64, limit int) (page auditdb.ChangePage, err error) {
+func (store *auditBoltStore) Changes(ctx context.Context, after uint64, limit int, until ...uint64) (page auditdb.ChangePage, err error) {
 	if limit < 1 || limit > auditdb.MaxQueryLimit {
 		return page, auditdb.ErrInvalidLimit
 	}
@@ -773,6 +773,18 @@ func (store *auditBoltStore) Changes(ctx context.Context, after uint64, limit in
 		if e != nil {
 			return e
 		}
+		// Freeze the requested (after, until] window in this read transaction.
+		// Old callers without an explicit cutoff still read the latest page.
+		upper := changes.Sequence()
+		if len(until) > 1 || (len(until) == 1 && until[0] > upper) {
+			return auditdb.ErrInvalidQuery
+		}
+		if len(until) == 1 {
+			upper = until[0]
+		}
+		if after > upper {
+			return auditdb.ErrInvalidQuery
+		}
 		cursor := changes.Cursor()
 		var seek [8]byte
 		binary.BigEndian.PutUint64(seek[:], after)
@@ -780,7 +792,7 @@ func (store *auditBoltStore) Changes(ctx context.Context, after uint64, limit in
 		if key != nil && bytes.Equal(key, seek[:]) {
 			key, value = cursor.Next()
 		}
-		for ; key != nil; key, value = cursor.Next() {
+		for page.Cursor < upper {
 			if e := ctx.Err(); e != nil {
 				return e
 			}
@@ -788,15 +800,16 @@ func (store *auditBoltStore) Changes(ctx context.Context, after uint64, limit in
 				page.HasMore = true
 				break
 			}
-			var event auditdb.Event
-			if e := json.Unmarshal(events.Get(value), &event); e != nil {
-				return e
+			if len(key) != 8 || binary.BigEndian.Uint64(key) != page.Cursor+1 {
+				return auditdb.ErrInvalidQuery
 			}
-			page.Events = append(page.Events, event)
-			page.Cursor = binary.BigEndian.Uint64(key)
-		}
-		if after > changes.Sequence() {
-			return auditdb.ErrInvalidQuery
+			event, decodeErr := decodeTerminalEvent(value, events.Get(value))
+			if decodeErr != nil {
+				return decodeErr
+			}
+			page.Cursor++
+			page.Events = append(page.Events, auditdb.Change{Event: *event, Cursor: page.Cursor})
+			key, value = cursor.Next()
 		}
 		return nil
 	})

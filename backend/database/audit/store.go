@@ -43,15 +43,22 @@ type QueryResult struct {
 	NextID  string
 }
 
+// Change.Cursor is the persisted sequence of this event, independent of wall time.
+type Change struct {
+	Event
+	Cursor uint64
+}
+
 type ChangePage struct {
 	Cursor  uint64
 	HasMore bool
-	Events  []Event
+	Events  []Change
 }
+
 type Store interface {
 	ChangeHead() (uint64, error)
 	ChangeEpoch() (string, error)
-	Changes(context.Context, uint64, int) (ChangePage, error)
+	Changes(context.Context, uint64, int, ...uint64) (ChangePage, error)
 	CreatePending(event Event) error
 	Finalize(requestID string, finalization Finalization) (*Event, error)
 	AppendTerminal(event Event) (*Event, error)

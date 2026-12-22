@@ -280,8 +280,8 @@ func TestAuditQueryActorDoesNotConfuseNumericUsernameAndUserID(t *testing.T) {
 		auditdb.ResultSuccess,
 	)
 	numericUsername.UserID = nil
-	if _, err := queryStore.AppendTerminal(numericUsername); err != nil {
-		t.Fatalf("append numeric username event: %v", err)
+	if _, appendErr := queryStore.AppendTerminal(numericUsername); appendErr != nil {
+		t.Fatalf("append numeric username event: %v", appendErr)
 	}
 
 	result, err := queryStore.Query(context.Background(), auditdb.QueryOptions{Actor: "42", Limit: 10})
@@ -400,8 +400,8 @@ func removeAuditUsernameIndex(t *testing.T, store *auditBoltStore, event auditdb
 		if actors.Get(usernameKey) == nil {
 			return errors.New("missing username actor index entry")
 		}
-		if err := actors.Delete(usernameKey); err != nil {
-			return err
+		if deleteErr := actors.Delete(usernameKey); deleteErr != nil {
+			return deleteErr
 		}
 		if actors.Get(usernameKey) != nil {
 			return errors.New("username actor index entry was not removed")

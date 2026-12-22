@@ -10,11 +10,24 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gtsteffaniak/filebrowser/backend/common/utils"
 	auditdb "github.com/gtsteffaniak/filebrowser/backend/database/audit"
 	"github.com/gtsteffaniak/filebrowser/backend/indexing"
 )
+
+func operationHeader(r *http.Request) string {
+	values := r.Header.Values("X-CF-Operation")
+	if len(values) != 1 || len(values[0]) != 64 {
+		return ""
+	}
+	id := values[0]
+	if _, err := hex.DecodeString(id); err != nil || id != strings.ToLower(id) {
+		return ""
+	}
+	return id
+}
 
 // Reserve the audit row before publishing bytes. After a process interruption the
 // recovered unknown row tells consumers to rescan the affected directory.
@@ -62,6 +75,9 @@ func auditMutation(d *requestContext, action auditdb.Action, source, filename, t
 		ev.Origin = auditdb.OriginInternal
 		ev.Username = "retention"
 	}
+	if d != nil && objectID == "" && ev.AuthMethod == auditdb.AuthMethodToken && ev.Origin == auditdb.OriginHTTP {
+		ev.OperationID = d.changeID
+	}
 	if err := store.Audit.CreatePending(ev); err != nil {
 		return err
 	}
@@ -74,12 +90,31 @@ func auditMutation(d *requestContext, action auditdb.Action, source, filename, t
 	if err != nil {
 		result = auditdb.ResultFailed
 		status = errToStatus(err)
+		if status == http.StatusForbidden || status == http.StatusUnauthorized {
+			result = auditdb.ResultDenied
+		}
 	}
 	_, saveErr := store.Audit.Finalize(ev.RequestID, auditdb.Finalization{Result: result, HTTPStatus: &status})
 	return errors.Join(err, saveErr)
 }
 
+func fileMutation(action auditdb.Action) bool {
+	switch action {
+	case auditdb.ActionFileUpload, auditdb.ActionFileModify, auditdb.ActionFileMkdir,
+		auditdb.ActionFileMove, auditdb.ActionFileRename, auditdb.ActionFileCopy,
+		auditdb.ActionFileDelete, auditdb.ActionFileTrash, auditdb.ActionFilePurge,
+		auditdb.ActionFileRestore, auditdb.ActionArchiveCreate, auditdb.ActionArchiveExtract,
+		auditdb.ActionOnlyOfficeSave, auditdb.ActionWebDAVWrite:
+		return true
+	default:
+		return false
+	}
+}
+
 type visibleChange struct {
+	Cursor      uint64         `json:"cursor"`
+	Timestamp   time.Time      `json:"timestamp"`
+	TrashID     string         `json:"trash_id,omitempty"`
 	Action      auditdb.Action `json:"action"`
 	Path        string         `json:"path,omitempty"`
 	Target      string         `json:"target,omitempty"`
@@ -121,28 +156,34 @@ func fileChangesHandler(w http.ResponseWriter, r *http.Request, d *requestContex
 	if epochErr != nil {
 		return http.StatusServiceUnavailable, nil
 	}
+	visibility := store.Access.ReadScopeStamp(idx.Path, root, d.user.Username)
 	if prior := q.Get("epoch"); prior != "" && prior != epoch {
 		return http.StatusConflict, nil
 	}
 	if q.Get("head") == "true" {
-		if store.Audit == nil {
-			return http.StatusServiceUnavailable, nil
-		}
 		head, e := store.Audit.ChangeHead()
 		if e != nil {
 			return http.StatusServiceUnavailable, nil
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		return renderJSON(w, r, map[string]any{"cursor": head, "epoch": epoch})
+		return renderJSON(w, r, map[string]any{"cursor": head, "epoch": epoch, "visibility": visibility})
 	}
 	after, err := strconv.ParseUint(q.Get("after"), 10, 64)
 	if err != nil {
 		return http.StatusBadRequest, nil
 	}
-	if store.Audit == nil {
-		return http.StatusServiceUnavailable, nil
+	var until []uint64
+	if values, ok := q["until"]; ok {
+		if len(values) != 1 {
+			return http.StatusBadRequest, nil
+		}
+		cutoff, parseErr := strconv.ParseUint(values[0], 10, 64)
+		if parseErr != nil {
+			return http.StatusBadRequest, nil
+		}
+		until = []uint64{cutoff}
 	}
-	page, err := store.Audit.Changes(r.Context(), after, 200)
+	page, err := store.Audit.Changes(r.Context(), after, auditdb.MaxQueryLimit, until...)
 	if errors.Is(err, auditdb.ErrInvalidQuery) {
 		return http.StatusConflict, nil
 	}
@@ -190,7 +231,7 @@ func fileChangesHandler(w http.ResponseWriter, r *http.Request, d *requestContex
 	}
 	changes := []visibleChange{}
 	for _, ev := range page.Events {
-		if ev.Result != auditdb.ResultSuccess && ev.Result != auditdb.ResultUnknown {
+		if !fileMutation(ev.Action) || (ev.Result != auditdb.ResultSuccess && ev.Result != auditdb.ResultUnknown) {
 			continue
 		}
 		from, to := scoped(ev.Source, ev.Path), scoped(ev.TargetSource, ev.TargetPath)
@@ -212,10 +253,23 @@ func fileChangesHandler(w http.ResponseWriter, r *http.Request, d *requestContex
 				to = counterpart(ev.TargetSource, candidate)
 			}
 		}
-		changes = append(changes, visibleChange{Action: ev.Action, Path: from, Target: to, OperationID: ev.OperationID, Uncertain: ev.Result == auditdb.ResultUnknown})
+		change := visibleChange{
+			Action: ev.Action, Path: from, Target: to, Cursor: ev.Cursor, Timestamp: ev.TimestampUTC,
+			OperationID: ev.OperationID, Uncertain: ev.Result == auditdb.ResultUnknown,
+		}
+		// Keep the original field for older clients. A trash object ID is never
+		// evidence that the consumer itself performed this change.
+		switch ev.Action {
+		case auditdb.ActionFileTrash, auditdb.ActionFileRestore, auditdb.ActionFilePurge:
+			change.TrashID = ev.OperationID
+		}
+		changes = append(changes, change)
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	return renderJSON(w, r, map[string]any{"epoch": epoch, "items": changes, "cursor": page.Cursor, "has_more": page.HasMore})
+	return renderJSON(w, r, map[string]any{
+		"epoch": epoch, "items": changes, "cursor": page.Cursor,
+		"has_more": page.HasMore, "visibility": visibility,
+	})
 }
 
 type changeResponse struct {
@@ -251,6 +305,10 @@ func auditRejected(action auditdb.Action, next handleFunc) handleFunc {
 			Action: action, Origin: auditdb.OriginHTTP, AuthMethod: auditdb.AuthMethodSession, Result: result, HTTPStatus: &code}
 		if d.user != nil {
 			ev.Username = d.user.Username
+			if d.token != "" {
+				ev.AuthMethod = auditdb.AuthMethodToken
+				ev.OperationID = d.changeID
+			}
 		}
 		source := r.URL.Query().Get("source")
 		if idx := indexing.GetIndex(source); source != "" && idx != nil && idx.Name == source && d.user != nil {

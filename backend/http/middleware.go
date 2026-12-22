@@ -33,6 +33,7 @@ import (
 type requestContext struct {
 	changeOrigin   auditdb.Origin
 	auditAttempted bool
+	changeID       string
 	user           *users.User
 	shareUser      *users.User
 	shareAccess    publicShareAccess
@@ -1008,6 +1009,11 @@ func withUserHelper(fn handleFunc) handleFunc {
 			}
 
 			if applyTokenPermissions {
+				// Correlation only. Apply the same token/user intersection below,
+				// independent of a caller-supplied identifier.
+				if tk.Name != "" {
+					data.changeID = operationHeader(r)
+				}
 				requestUser := *data.user
 				requestUser.Permissions = users.IntersectPermissions(data.user.Permissions, tokenPermissions)
 				data.user = &requestUser
