@@ -64,6 +64,25 @@ func TestEventValidationAcceptsValidTerminalEvent(t *testing.T) {
 	}
 }
 
+func TestAuditConfiguredSourceNames(t *testing.T) {
+	for _, name := range []string{"playwright + files", "企业资料", "enterprise-files"} {
+		event := validTerminalEvent()
+		event.Source, event.TargetSource = name, name
+		if err := event.Validate(); err != nil {
+			t.Errorf("valid audit source %q rejected: %v", name, err)
+		}
+		filter, err := NormalizeQueryOptions(QueryOptions{Source: name, Limit: 10})
+		if err != nil || filter.Source != name {
+			t.Errorf("source filter must preserve %q: %v", name, err)
+		}
+	}
+	for _, name := range []string{"/srv/data", "file://private", "source?key=value", "a\nb", "../files", "files "} {
+		if validSource(name) {
+			t.Errorf("unsafe source accepted: %q", name)
+		}
+	}
+}
+
 func TestEventValidationRejectsInvalidFields(t *testing.T) {
 	tests := []struct {
 		name   string

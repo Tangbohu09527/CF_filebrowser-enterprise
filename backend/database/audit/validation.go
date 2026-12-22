@@ -30,7 +30,7 @@ var (
 	requestIDPattern        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]*$`)
 	referencePattern        = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	errorCodePattern        = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
-	sourcePattern           = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._ -]*$`)
+	sourcePattern           = regexp.MustCompile(`^[\p{L}0-9][\p{L}0-9._+ -]*$`)
 	eventIDPattern          = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	latestSortableTimestamp = time.Date(2262, 4, 11, 23, 47, 16, 854775807, time.UTC)
 )
