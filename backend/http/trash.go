@@ -350,7 +350,7 @@ func trashRestoreHandler(w http.ResponseWriter, r *http.Request, d *requestConte
 				store.Access.PermittedFresh(idx.Path, "/"+name, d.user.Username)
 		}
 	}
-	err = auditMutation(d, "file.restore", item.Source, item.OriginalPath, item.Source, destination, item.OperationID, func() error {
+	err = auditRecycleChange(d, item, destination, func() error {
 		var e error
 		item, e = s.RestoreWithParents(item.OperationID, request.RestoreOperationID, destination, d.user.ID, d.user.Username, allowParent)
 		return e

@@ -31,9 +31,24 @@ func operationHeader(r *http.Request) string {
 	return id
 }
 
+// Recycle operations keep their original path in the administrative audit.
+// On restore/purge the existing overwrite flag identifies a saved pre-replacement
+// version. Only the authenticated on-disk record can supply this bit, never an ID.
+func auditRecycleChange(d *requestContext, item *trash.Item, destination string, mutate func() error) error {
+	action, targetSource := auditdb.ActionFilePurge, ""
+	if destination != "" {
+		action, targetSource = auditdb.ActionFileRestore, item.Source
+	}
+	return auditFileChange(d, action, item.Source, item.OriginalPath, targetSource, destination, item.OperationID, item.Replacement, mutate)
+}
+
+func auditMutation(d *requestContext, action auditdb.Action, source, filename, targetSource, target, objectID string, mutate func() error) error {
+	return auditFileChange(d, action, source, filename, targetSource, target, objectID, false, mutate)
+}
+
 // Reserve the audit row before publishing bytes. After a process interruption the
 // recovered unknown row tells consumers to rescan the affected directory.
-func auditMutation(d *requestContext, action auditdb.Action, source, filename, targetSource, target, objectID string, mutate func() error) error {
+func auditFileChange(d *requestContext, action auditdb.Action, source, filename, targetSource, target, objectID string, replacement bool, mutate func() error) error {
 	if store == nil || store.Audit == nil {
 		return errAuditQueryUnavailable
 	}
@@ -45,6 +60,9 @@ func auditMutation(d *requestContext, action auditdb.Action, source, filename, t
 		Source: source, Path: path.Join("/", filepath.ToSlash(filename)), TargetSource: targetSource, OperationID: objectID,
 		Origin: auditdb.OriginHTTP, AuthMethod: auditdb.AuthMethodInternal}
 	ev.CanonicalPath = ev.Path
+	if replacement {
+		ev.Metadata = &auditdb.MetadataV1{SchemaVersion: auditdb.CurrentMetadataSchemaVersion, Overwrite: &replacement}
+	}
 	if target != "" {
 		ev.TargetPath = path.Join("/", filepath.ToSlash(target))
 		ev.TargetCanonicalPath = ev.TargetPath
@@ -247,6 +265,14 @@ func fileChangesHandler(w http.ResponseWriter, r *http.Request, d *requestContex
 			continue
 		}
 		from, to := scoped(ev.Source, ev.Path), scoped(ev.TargetSource, ev.TargetPath)
+		if ev.Metadata != nil && ev.Metadata.Overwrite != nil && *ev.Metadata.Overwrite {
+			switch ev.Action {
+			case auditdb.ActionFilePurge:
+				continue // only the historical payload disappeared
+			case auditdb.ActionFileRestore:
+				from = "" // only the restored destination was written
+			}
+		}
 		if from == "" && to == "" {
 			continue
 		}
@@ -264,6 +290,17 @@ func fileChangesHandler(w http.ResponseWriter, r *http.Request, d *requestContex
 				}
 				to = counterpart(ev.TargetSource, candidate)
 			}
+		}
+		// Dotted components are outside the material tool's path grammar.
+		// Keep the visible endpoint of a move, and always advance the cursor.
+		if strings.Contains(from, "/.") {
+			from = ""
+		}
+		if strings.Contains(to, "/.") {
+			to = ""
+		}
+		if from == "" && to == "" {
+			continue
 		}
 		change := visibleChange{
 			Action: ev.Action, Path: from, Target: to, Cursor: ev.Cursor, Timestamp: ev.TimestampUTC,

@@ -1,10 +1,13 @@
 package http
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +16,9 @@ import (
 	auditdb "github.com/gtsteffaniak/filebrowser/backend/database/audit"
 	dbshare "github.com/gtsteffaniak/filebrowser/backend/database/share"
 	"github.com/gtsteffaniak/filebrowser/backend/database/users"
+	"github.com/gtsteffaniak/filebrowser/backend/indexing"
 	"github.com/gtsteffaniak/filebrowser/backend/preview"
+	"github.com/gtsteffaniak/filebrowser/backend/trash"
 )
 
 func TestChangeFeedTracksRecycleRestorePurgeAndRestrictsReaders(t *testing.T) {
@@ -375,5 +380,106 @@ func TestChangeFeedVisibilityTracksScopeAndDoesNotExposeExcludedDirectories(t *t
 	t.Setenv("FILEBROWSER_KNOWLEDGE_READER", "")
 	if code, _ := callTrash(t, reader, fileChangesHandler, "GET", "/api/changes?source=source1&root=/public&head=true", "", nil); code != 403 {
 		t.Fatal(code)
+	}
+}
+
+func TestBackupActivityDoesNotReportRemovalOfTheCurrentPath(t *testing.T) {
+	for _, action := range []string{"manual", "retention", "restore"} {
+		t.Run(action, func(t *testing.T) {
+			root, user, id := createTrashFixture(t)
+			user.Permissions.Admin = true
+			name := "public/sample.txt"
+			s, err := trash.Open(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Stat(filepath.Join(root, name))
+			if err == nil {
+				err = s.PreserveReplacement(trash.Item{OperationID: id, Source: "source1", OriginalPath: name, Actor: user.Username, ActorID: user.ID}, before)
+			}
+			if err == nil {
+				_, err = s.SetRetentionPolicy(true, 1, time.Now())
+			}
+			s.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(filepath.Join(root, name), []byte("current"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			want := auditdb.ActionFilePurge
+			switch action {
+			case "manual":
+				_, err = purgeTrashItem(indexing.GetIndex("source1"), "", &requestContext{user: user}, id)
+			case "retention":
+				err = cleanTrashSource(context.Background(), root, time.Now().Add(48*time.Hour))
+			case "restore":
+				want = auditdb.ActionFileRestore
+				req := trashRequest{Source: "source1", Path: "/public/old.txt", RestoreOperationID: "restore-prior-copy"}
+				if code, msg := callTrash(t, user, trashRestoreHandler, "POST", "/api/trash/"+id+"/restore", id, req); code != 200 {
+					t.Fatal(code, msg)
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := store.Audit.Changes(context.Background(), 0, 100)
+			if err != nil || len(raw.Events) != 1 || raw.Events[0].Action != want || raw.Events[0].Path != "/"+name || raw.Events[0].Result != auditdb.ResultSuccess {
+				t.Fatal("backup lifecycle must still be audited", err)
+			}
+			code, body := callTrash(t, user, fileChangesHandler, "GET", "/api/changes?source=source1&root=/public&after=0", "", nil)
+			var page struct {
+				Items  []visibleChange
+				Cursor uint64
+			}
+			if code != 200 || json.Unmarshal([]byte(body), &page) != nil || page.Cursor != raw.Cursor {
+				t.Fatal(code, body)
+			}
+			if action == "restore" {
+				if len(page.Items) != 1 || page.Items[0].Target != "/public/old.txt" || page.Items[0].Path != "" {
+					t.Fatal(body)
+				}
+			} else if len(page.Items) != 0 {
+				t.Fatal(body)
+			}
+			requireBytes(t, filepath.Join(root, name), "current")
+		})
+	}
+}
+
+func TestHiddenDirectoryMembersStayRecoverableOutsideMaterialChanges(t *testing.T) {
+	root, user, id := createTrashFixture(t)
+	user.Permissions.Admin = true
+	dir := filepath.Join(root, "public", "old")
+	if e := os.MkdirAll(filepath.Join(dir, ".hidden"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	for _, child := range []string{".DS_Store", ".hidden/notes", "visible.txt"} {
+		if e := os.WriteFile(filepath.Join(dir, child), []byte("example"), 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	// Assign deterministic timestamps to freshly created fixture directories.
+	for _, dirName := range []string{filepath.Join(dir, ".hidden"), dir} {
+		stamp := time.Unix(1700000000, 0)
+		if e := os.Chtimes(dirName, stamp, stamp); e != nil {
+			t.Fatal(e)
+		}
+	}
+	request := directoryTrashRequest{Source: "source1", Path: "/public/old", OperationID: id, Snapshot: previewFolder(t, user, "/public/old")}
+	if code, body := callTrash(t, user, directoryTrashPost, "POST", "/api/trash/directories", "", request); code != 200 {
+		t.Fatal(code, body)
+	}
+	code, body := callTrash(t, user, fileChangesHandler, "GET", "/api/changes?source=source1&root=/public&after=0", "", nil)
+	var page struct {
+		Items  []visibleChange
+		Cursor uint64
+	}
+	if code != 200 || json.Unmarshal([]byte(body), &page) != nil || page.Cursor != 5 || len(page.Items) != 2 || strings.Contains(body, ".DS_Store") || strings.Contains(body, ".hidden") || !strings.Contains(body, "visible.txt") {
+		t.Fatalf("material changes %d %s", code, body)
+	}
+	code, body = callTrash(t, user, trashListHandler, "GET", "/api/trash?source=source1", "", nil)
+	if code != 200 || !strings.Contains(body, ".DS_Store") || !strings.Contains(body, ".hidden") {
+		t.Fatal("hidden files not recoverable")
 	}
 }
