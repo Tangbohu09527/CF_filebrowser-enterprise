@@ -33,8 +33,7 @@ type SearchResult struct {
 // SearchQuery.Run so index failures can never be reported as an empty list.
 func (idx *Index) Search(search, scope, sourceSession string, largest bool, limit int, olderThanUnix, newerThanUnix int64, useWildcard bool) []*SearchResult {
 	q := SearchQuery{Options: iteminfo.ParseSearch(search), Sources: []string{idx.Name}, Scopes: map[string]string{idx.Name: scope}, Session: sourceSession, Largest: largest, Limit: limit, Wildcard: useWildcard}
-	q.Options.ModifiedOlderThan = olderThanUnix
-	q.Options.ModifiedNewerThan = newerThanUnix
+	q.SetDateBounds(olderThanUnix, newerThanUnix)
 	rows, _ := q.run(idx.db)
 	return rows
 }
@@ -48,6 +47,17 @@ type SearchQuery struct {
 	Limit    int
 	Wildcard bool
 	Visible  func(*SearchResult) bool
+}
+
+// Explicit dates from the picker override only the bounds the user supplied.
+// Zero is the existing sentinel for an absent query parameter.
+func (q *SearchQuery) SetDateBounds(older, newer int64) {
+	if older > 0 {
+		q.Options.ModifiedOlderThan = older
+	}
+	if newer > 0 {
+		q.Options.ModifiedNewerThan = newer
+	}
 }
 
 var ErrSearchSuperseded = errors.New("search superseded")
@@ -201,8 +211,7 @@ func searchDateMatches(modUnix int64, opts iteminfo.SearchOptions) bool {
 // SearchMultiSources retains the existing non-HTTP helper.
 func SearchMultiSources(search string, sources []string, sourceScopes map[string]string, sourceSession string, largest bool, limit int, olderThanUnix, newerThanUnix int64, useWildcard bool) []*SearchResult {
 	q := SearchQuery{Options: iteminfo.ParseSearch(search), Sources: sources, Scopes: sourceScopes, Session: sourceSession, Largest: largest, Limit: limit, Wildcard: useWildcard}
-	q.Options.ModifiedOlderThan = olderThanUnix
-	q.Options.ModifiedNewerThan = newerThanUnix
+	q.SetDateBounds(olderThanUnix, newerThanUnix)
 	rows, _ := q.Run()
 	return rows
 }

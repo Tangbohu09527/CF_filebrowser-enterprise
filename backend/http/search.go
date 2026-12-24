@@ -141,8 +141,6 @@ func searchHandler(w http.ResponseWriter, r *http.Request, d *requestContext) (i
 		}
 		sources[source] = idx
 	}
-	searchOptions.parsed.ModifiedOlderThan = searchOptions.olderThanUnix
-	searchOptions.parsed.ModifiedNewerThan = searchOptions.newerThanUnix
 	query := indexing.SearchQuery{
 		Options: searchOptions.parsed, Sources: searchOptions.sources, Scopes: searchOptions.combinedPath,
 		Session: searchOptions.sessionId, Largest: searchOptions.largest, Wildcard: searchOptions.useWildcard, Limit: searchSize + 1,
@@ -156,6 +154,7 @@ func searchHandler(w http.ResponseWriter, r *http.Request, d *requestContext) (i
 			return hit.Type == "directory" || d.user.HideFileExt == "" || !utils.HideFileByExt(filepath.Base(hit.Path), d.user.HideFileExt)
 		},
 	}
+	query.SetDateBounds(searchOptions.olderThanUnix, searchOptions.newerThanUnix)
 	response, searchErr := query.Run()
 	if errors.Is(searchErr, indexing.ErrSearchSuperseded) {
 		return http.StatusConflict, searchErr

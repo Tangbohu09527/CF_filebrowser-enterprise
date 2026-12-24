@@ -98,3 +98,50 @@ func TestChineseSearchScopedLimitAndIndexFailure(t *testing.T) {
 	}
 	call(q, 503)
 }
+
+func TestInlineSearchDatesSurviveEmptyParameters(t *testing.T) {
+	_, user, _ := createTrashFixture(t)
+	idx := indexing.GetIndex("source1")
+	idx.Config.ResolvedRules.IndexingDisabled = false
+	for _, year := range []int{2024, 2025, 2026} {
+		name := fmt.Sprintf("报告%d.pdf", year)
+		filename := "/public/" + name
+		meta := iteminfo.ItemInfo{Name: name, Type: "application/pdf", ModTime: time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC), Size: 10}
+		if err := indexing.GetIndexDB().InsertItem("source1", filename, &iteminfo.FileInfo{Path: filename, ItemInfo: meta}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inline := "type:newerThan=2025-01-01 type:olderThan=2026-01-01 报告"
+	assertRows := func(label string, rows []*indexing.SearchResult, expected int) {
+		t.Helper()
+		if len(rows) != expected {
+			t.Errorf("%s matched %d instead of %d", label, len(rows), expected)
+			return
+		}
+		for _, row := range rows {
+			if strings.Contains(row.Path, "2026") || expected == 1 && !strings.Contains(row.Path, "2025") {
+				t.Errorf("%s: wrong interval %s", label, row.Path)
+			}
+		}
+	}
+	assertRows("legacy", idx.Search(inline, "/public/", "", false, 10, 0, 0, false), 1)
+	assertRows("multi", indexing.SearchMultiSources(inline, []string{"source1"}, map[string]string{"source1": "/public/"}, "", false, 10, 0, 0, false), 1)
+	q := url.Values{"source": {"source1"}, "scope": {"/public/"}, "query": {inline}}
+	for _, c := range []struct {
+		label string
+		newer string
+		count int
+	}{{"inline", "", 1}, {"picker overrides lower only", "1704067200", 2}} {
+		q.Set("newerThan", c.newer)
+		req := httptest.NewRequest("GET", "/api/tools/search?"+q.Encode(), nil)
+		w := httptest.NewRecorder()
+		if code, err := searchHandler(w, req, &requestContext{user: user}); err != nil || code >= 400 {
+			t.Fatal(code, err)
+		}
+		var rows []*indexing.SearchResult
+		if err := json.Unmarshal(w.Body.Bytes(), &rows); err != nil {
+			t.Fatal(err)
+		}
+		assertRows(c.label, rows, c.count)
+	}
+}
