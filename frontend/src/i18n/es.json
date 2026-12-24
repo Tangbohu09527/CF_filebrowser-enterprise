@@ -920,7 +920,7 @@
     "chooseFolder": "Elegir carpeta de restauración",
     "originalOnly": "Este archivo solo puede volver a su ruta original.",
     "restoreFailed": "Restauración incompleta. Revise destino y permisos.",
-    "folderHint": "Los archivos van a la papelera por separado. Solo se quitan carpetas vacías, que no se restauran por separado.",
+    "folderHint": "Los archivos van a la papelera por separado. Solo se quitan carpetas vacías, que no se restauran por separado. Antes de enviarlas a la papelera se revocarán los enlaces compartidos de estas carpetas y su contenido.",
     "inspectFolder": "Revisar carpetas",
     "folderPreview": "Enviar {files} archivos a la papelera y quitar {directories} carpetas vacías.",
     "folderReview": "Revise la carpeta y la papelera antes de reintentar. Operación {id}.",

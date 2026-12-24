@@ -36,21 +36,32 @@ export function pendingRestore(item) {
   }
 }
 
+// Match the server's virtual path, including attempts persisted by older UIs.
+// Reject physical and parent paths before reducing repeated separators.
+function restorePath(value) {
+  if (typeof value !== 'string') return null;
+  const normalized = value.replace(/\\/g, '/');
+  if (!normalized || normalized.startsWith('//') || normalized.includes('\0') || normalized.includes(':')) return null;
+  const parts = normalized.split('/').filter(part => part && part !== '.');
+  if (!parts.length || parts.includes('..')) return null;
+  return `/${parts.join('/')}`;
+}
+
 // Only a matching failed attempt proves that the user can choose a different
 // destination. A generic 409 can also mean an ID collision or a changed item.
 export async function checkedRestore(item, path, checkOnly = false) {
   const key = restoreKey(item);
   const pending = pendingRestore(item);
   if (pending?.blocked || (checkOnly && !pending)) return { state: 'unknown' };
-  if (!pending && item.original_only && path !== item.path) return { state: 'failed' };
+  const target = restorePath(pending ? pending.path : path);
+  if (!pending && (!target || (item.original_only && target !== item.path))) return { state: 'failed' };
   const id = pending?.id || randomUuid();
-  const target = pending?.path || path;
   let result;
   try {
     if (!pending) {
-      localStorage.setItem(key, JSON.stringify({ id, path }));
+      localStorage.setItem(key, JSON.stringify({ id, path: target }));
       try {
-        result = await restoreTrash(item.source, item.operation_id, path, id, !item.original_only);
+        result = await restoreTrash(item.source, item.operation_id, target, id, !item.original_only);
       } catch (error) {
         if ([400, 403].includes(error.status)) {
           localStorage.removeItem(key);
@@ -58,10 +69,21 @@ export async function checkedRestore(item, path, checkOnly = false) {
         }
       }
     }
-    result ||= await getTrash(item.source, item.operation_id, id);
+    if (!result) {
+      try {
+        result = await getTrash(item.source, item.operation_id, id);
+      } catch (error) {
+        // A missing attempt ends this intent. Never resubmit in this click.
+        if (error.status === 404) {
+          localStorage.removeItem(key);
+          return { state: 'failed' };
+        }
+        throw error;
+      }
+    }
     const attempt = result.restore_attempt;
     if (result.source !== item.source || result.operation_id !== item.operation_id ||
-        attempt?.operation_id !== id || attempt.trash_operation_id !== item.operation_id || attempt.path !== target) {
+        attempt?.operation_id !== id || attempt.trash_operation_id !== item.operation_id || !target || restorePath(attempt.path) !== target) {
       return { state: 'unknown' };
     }
     if (attempt.state === 'restored' && result.state === 'restored') {

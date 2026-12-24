@@ -6,6 +6,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/gtsteffaniak/filebrowser/backend/common/utils"
 	"github.com/gtsteffaniak/filebrowser/backend/indexing"
@@ -23,12 +24,14 @@ func managedArchive(idx *indexing.Index) bool {
 	return strings.EqualFold(idx.Name, "wechat-originals") || strings.EqualFold(filepath.Base(idx.Path), "wechat-originals")
 }
 
+// managedArchive enforces the WeChat source boundary separately. The name
+// "Originals" is valid anywhere in an ordinary product directory.
 func protectedTree(name string) bool {
 	if utils.IsReservedStoragePath(name) {
 		return true
 	}
 	for _, component := range strings.Split(filepath.ToSlash(name), "/") {
-		if component == "机器人工作区" || component == "企业知识" || strings.EqualFold(component, "originals") {
+		if component == "机器人工作区" || component == "企业知识" {
 			return true
 		}
 	}
@@ -123,7 +126,9 @@ func directoryTrashGet(w http.ResponseWriter, r *http.Request, d *requestContext
 		return trashStatus(err)
 	}
 	defer s.Close()
-	receipt, err := s.FolderReceipt(r.PathValue("id"))
+	receipt, err := s.FolderReceipt(r.PathValue("id"), func(item *trash.DirectoryReceipt) bool {
+		return item.Source == idx.Name && item.ActorID == d.user.ID && item.Actor == d.user.Username && directoryAllowed(d, idx, scope)(item.OriginalPath)
+	})
 	if err != nil {
 		return trashStatus(err)
 	}
@@ -156,8 +161,28 @@ func directoryTrashPost(w http.ResponseWriter, r *http.Request, d *requestContex
 	defer s.Close()
 	op := trash.DirectoryReceipt{OperationID: req.OperationID, Source: req.Source, OriginalPath: name, ActorID: d.user.ID, Actor: d.user.Username}
 	op.Snapshot = req.Snapshot
-	receipt, err := s.RecycleDirectory(op, directoryAllowed(d, idx, scope), func(filename, id string, perform func() error) error {
+	allowed := directoryAllowed(d, idx, scope)
+	// This callback only runs for a new, fully revalidated preview. Replaying
+	// an old receipt must never revoke links for a newly created folder.
+	revoke := sync.OnceValue(func() error {
+		if store.Share == nil {
+			return os.ErrPermission
+		}
+		return store.Share.RevokeDirectory(idx.Path, name, func(p string, remove func() error) error {
+			member := strings.Trim(path.Clean("/"+filepath.ToSlash(p)), "/")
+			if !allowed(member) {
+				return os.ErrPermission
+			}
+			return auditMutation(d, "share.delete", idx.Name, member, "", "", "", remove)
+		})
+	})
+	started := false
+	receipt, err := s.RecycleDirectory(op, allowed, func(filename, id string, perform func() error) error {
 		if e := r.Context().Err(); e != nil {
+			return e
+		}
+		started = true
+		if e := revoke(); e != nil {
 			return e
 		}
 		if id == "" {
@@ -167,6 +192,9 @@ func directoryTrashPost(w http.ResponseWriter, r *http.Request, d *requestContex
 	})
 	if err != nil {
 		return trashStatus(err)
+	}
+	if !started {
+		return renderDirectoryReceipt(w, r, d, idx, scope, receipt)
 	}
 	if receipt.State == "trashed" {
 		idx.DeleteMetadata("/"+name, true, true)

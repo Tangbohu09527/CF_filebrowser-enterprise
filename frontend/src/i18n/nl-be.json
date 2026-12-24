@@ -920,7 +920,7 @@
     "chooseFolder": "Herstelmap kiezen",
     "originalOnly": "Dit bestand mag alleen naar de oorspronkelijke locatie terug.",
     "restoreFailed": "Herstel niet voltooid. Controleer het doel en de rechten.",
-    "folderHint": "Bestanden gaan apart naar de prullenbak. Alleen lege mappen worden verwijderd en kunnen niet apart worden hersteld.",
+    "folderHint": "Bestanden gaan apart naar de prullenbak. Alleen lege mappen worden verwijderd en kunnen niet apart worden hersteld. De deellinks voor deze mappen en hun inhoud worden ingetrokken voordat ze naar de prullenbak gaan.",
     "inspectFolder": "Mappen controleren",
     "folderPreview": "{files} bestanden naar de prullenbak verplaatsen en {directories} lege mappen verwijderen.",
     "folderReview": "Controleer de map en de prullenbak voor u het opnieuw probeert. Bewerking {id}.",

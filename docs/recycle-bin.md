@@ -67,7 +67,21 @@ and the snapshot must match before commit. On a failure, processing stops and
 a partial or unknown receipt is retained. Review remaining entries before a
 new explicit preview. Empty directory removal uses rmdir semantics only.
 No empty-directory history is created. A folder receipt never starts background
-work. Interrupted requests are checked by ID and per-file journals.
+work. Under the Source lock an interrupted receipt is reconciled from matching
+child journals and the presence of the directory. This does not replay the
+deletion. A partial completion needs a new preview. The preview and confirmation
+each read the bytes once. The single-file move reuses the confirmation digest
+and checks file identity, length and modification time before and after the move.
+
+A confirmed directory recycle first revokes the folder's links and the links
+below it. Unrelated roots and similarly named folders are unaffected. Old links
+remain revoked on partial failure or restore. A replay only reads the original
+receipt. An ordinary enterprise folder named Originals is not a WeChat source.
+
+The material change feed omits hidden path components and purged replacement
+backups. A restored backup reports only the actual target. The full audit retains
+the original path, recycle ID and action. The overwrite flag on a restore or
+purge identifies a replacement backup from the journal.
 
 The Web default is the restorable file list. Listing enumerates journal IDs
 and checks current access. Reuse of bounded decoded metadata requires the same

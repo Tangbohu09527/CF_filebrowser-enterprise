@@ -920,7 +920,7 @@
     "chooseFolder": "Alegeți dosarul de restaurare",
     "originalOnly": "Fișierul poate fi restaurat doar la locația inițială.",
     "restoreFailed": "Restaurare incompletă. Verificați destinația și permisiunile.",
-    "folderHint": "Fișierele se mută separat în coș. Se elimină doar dosarele goale, care nu se pot restaura separat.",
+    "folderHint": "Fișierele se mută separat în coș. Se elimină doar dosarele goale, care nu se pot restaura separat. Linkurile de partajare pentru aceste dosare și conținutul lor vor fi revocate înainte de mutarea la coș.",
     "inspectFolder": "Verifică dosarele",
     "folderPreview": "Fișiere de mutat în coș: {files}. Dosare goale de eliminat: {directories}.",
     "folderReview": "Verificați dosarul și coșul înainte de a reîncerca. Operația {id}.",

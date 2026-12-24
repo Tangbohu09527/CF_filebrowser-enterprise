@@ -1,6 +1,8 @@
 package share
 
 import (
+	"path"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -370,6 +372,47 @@ func (s *Storage) UpdateShares(oldSource, oldPath, newSource, newPath string) (i
 		updated++
 	}
 	return updated, nil
+}
+
+// RevokeDirectory removes old links before a confirmed directory recycle
+// can free their paths for reuse. Serialize with moves and download counters.
+func (s *Storage) RevokeDirectory(source, folder string, audit func(string, func() error) error) error {
+	normalize := func(name string) string {
+		name = path.Clean("/" + strings.ReplaceAll(name, "\\", "/"))
+		if runtime.GOOS == "windows" {
+			name = strings.ToLower(name)
+		}
+		return name
+	}
+	root := normalize(folder)
+	if root == "/" || source == "" {
+		return errors.ErrInvalidRequestParams
+	}
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
+	links, err := s.back.All()
+	if err != nil && err != errors.ErrNotExist {
+		return err
+	}
+	for _, link := range links {
+		if link == nil || link.Source != source {
+			continue
+		}
+		name := normalize(link.Path)
+		if name != root && !strings.HasPrefix(name, root+"/") {
+			continue
+		}
+		if err = audit(link.Path, func() error {
+			if e := s.back.Delete(link.Hash); e != nil {
+				return e
+			}
+			s.deleteFromCache(link.Hash)
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // UpdateSharePath updates the path for a specific share identified by hash

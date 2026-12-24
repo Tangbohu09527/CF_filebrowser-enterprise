@@ -920,7 +920,7 @@
     "chooseFolder": "Scegli cartella di ripristino",
     "originalOnly": "Solo il percorso originale è consentito.",
     "restoreFailed": "Ripristino incompleto. Controlla destinazione e permessi.",
-    "folderHint": "Ogni file viene spostato nel cestino. Solo le cartelle vuote vengono rimosse, senza ripristino separato.",
+    "folderHint": "Ogni file viene spostato nel cestino. Solo le cartelle vuote vengono rimosse, senza ripristino separato. I link di condivisione di queste cartelle e dei loro contenuti verranno revocati prima dello spostamento nel cestino.",
     "inspectFolder": "Verifica cartelle",
     "folderPreview": "Sposta {files} file nel cestino e rimuovi {directories} cartelle vuote.",
     "folderReview": "Prima di riprovare verifica cartella e cestino. Operazione {id}.",

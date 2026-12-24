@@ -920,7 +920,7 @@
     "chooseFolder": "Vybrať cieľový priečinok",
     "originalOnly": "Možno obnoviť iba na pôvodné miesto.",
     "restoreFailed": "Obnovenie nie je dokončené. Skontrolujte cieľ a oprávnenia.",
-    "folderHint": "Súbory sa presunú do koša jednotlivo. Odstránia sa iba prázdne priečinky, ktoré nie je možné samostatne obnoviť.",
+    "folderHint": "Súbory sa presunú do koša jednotlivo. Odstránia sa iba prázdne priečinky, ktoré nie je možné samostatne obnoviť. Pred presunom do koša sa zrušia odkazy na zdieľanie týchto priečinkov a ich obsahu.",
     "inspectFolder": "Skontrolovať priečinky",
     "folderPreview": "Súborov do koša: {files}. Prázdnych priečinkov na odstránenie: {directories}.",
     "folderReview": "Pred opakovaním skontrolujte priečinok a kôš. Operácia {id}.",

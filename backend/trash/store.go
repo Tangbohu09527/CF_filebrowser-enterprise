@@ -68,6 +68,7 @@ type Store struct {
 	unlock func()
 	// Hooks are deliberately private and used by package tests to inject faults.
 	beforeSave func(*Item) error
+	hashFile   func(*os.Root, string) (string, os.FileInfo, error)
 	move       func(*os.Root, string, string) error
 }
 
@@ -109,7 +110,7 @@ func Open(sourcePath string) (*Store, error) {
 		return nil, ErrInvalid
 	}
 	mu.Lock()
-	return &Store{root: root, key: sourcePath, unlock: mu.Unlock, move: moveNoReplace}, nil
+	return &Store{root: root, key: sourcePath, unlock: mu.Unlock, move: moveNoReplace, hashFile: safefile.Checksum}, nil
 }
 
 func (s *Store) Close() error { defer s.unlock(); return s.root.Close() }
@@ -266,7 +267,7 @@ func (s *Store) load(id string) (*Item, error) {
 func (s *Store) Peek(id string) (*Item, error) { return s.load(id) }
 
 func (s *Store) checksum(filename string) (string, os.FileInfo, error) {
-	digest, info, err := safefile.Checksum(s.root, filename)
+	digest, info, err := s.hashFile(s.root, filename)
 	switch {
 	case errors.Is(err, safefile.ErrInvalid):
 		err = ErrInvalid
@@ -335,7 +336,7 @@ func (s *Store) Trash(item Item) (*Item, error) { return s.TrashExpected(item, "
 // TrashExpected binds the previewed file to the durable operation, including retries.
 func (s *Store) TrashExpected(item Item, expected string) (*Item, error) {
 	item.Replacement = false
-	return s.record(item, expected)
+	return s.record(item, expected, nil)
 }
 
 // PreserveReplacement saves a verified independent copy before a confirmed
@@ -345,7 +346,7 @@ func (s *Store) PreserveReplacement(item Item, before os.FileInfo) error {
 		return safefile.ErrChanged
 	}
 	item.Replacement = true
-	saved, err := s.record(item, "")
+	saved, err := s.record(item, "", nil)
 	if err != nil {
 		return err
 	}
@@ -355,7 +356,7 @@ func (s *Store) PreserveReplacement(item Item, before os.FileInfo) error {
 	return nil
 }
 
-func (s *Store) record(item Item, expected string) (*Item, error) {
+func (s *Store) record(item Item, expected string, verified os.FileInfo) (*Item, error) {
 	if !ValidID(item.OperationID) || !validFile(item.OriginalPath) {
 		return nil, ErrInvalid
 	}
@@ -369,9 +370,14 @@ func (s *Store) record(item Item, expected string) (*Item, error) {
 	if !os.IsNotExist(err) {
 		return nil, err
 	}
-	checksum, info, err := s.checksum(item.OriginalPath)
-	if err != nil {
-		return nil, err
+	checksum, info := expected, verified
+	if verified == nil {
+		checksum, info, err = s.checksum(item.OriginalPath)
+		if err != nil {
+			return nil, err
+		}
+	} else if expected == "" || !safefile.SameSnapshot(s.root, item.OriginalPath, verified) {
+		return nil, ErrConflict
 	}
 	if expected != "" && expected != checksum {
 		return nil, ErrConflict

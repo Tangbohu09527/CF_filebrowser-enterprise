@@ -920,7 +920,7 @@
     "chooseFolder": "Geri yükleme klasörünü seçin",
     "originalOnly": "Bu dosya yalnızca özgün konumuna geri yüklenebilir.",
     "restoreFailed": "Geri yükleme tamamlanmadı. Hedefi ve izinleri kontrol edin.",
-    "folderHint": "Dosyalar çöp kutusuna ayrı ayrı taşınır. Yalnızca boş klasörler kaldırılır ve ayrı olarak geri yüklenemez.",
+    "folderHint": "Dosyalar çöp kutusuna ayrı ayrı taşınır. Yalnızca boş klasörler kaldırılır ve ayrı olarak geri yüklenemez. Geri dönüşüm kutusuna taşınmadan önce bu klasörlerin ve içeriklerinin paylaşım bağlantıları iptal edilir.",
     "inspectFolder": "Klasörleri incele",
     "folderPreview": "{files} dosyayı çöp kutusuna taşı ve {directories} boş klasörü kaldır.",
     "folderReview": "Tekrar denemeden önce klasörü ve çöp kutusunu kontrol edin. İşlem {id}.",

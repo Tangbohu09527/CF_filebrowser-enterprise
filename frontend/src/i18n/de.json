@@ -920,7 +920,7 @@
     "chooseFolder": "Zielordner wählen",
     "originalOnly": "Nur am ursprünglichen Ort wiederherstellbar.",
     "restoreFailed": "Ziel und Berechtigungen prüfen. Wiederherstellung unvollständig.",
-    "folderHint": "Dateien werden einzeln in den Papierkorb verschoben. Nur leere Ordner werden entfernt und sind nicht separat wiederherstellbar.",
+    "folderHint": "Dateien werden einzeln in den Papierkorb verschoben. Nur leere Ordner werden entfernt und sind nicht separat wiederherstellbar. Vor dem Verschieben in den Papierkorb werden die Freigabelinks für diese Ordner und deren Inhalt widerrufen.",
     "inspectFolder": "Ordner prüfen",
     "folderPreview": "{files} Dateien in den Papierkorb verschieben und {directories} leere Ordner entfernen.",
     "folderReview": "Ordner und Papierkorb vor dem Wiederholen prüfen. Vorgang {id}.",

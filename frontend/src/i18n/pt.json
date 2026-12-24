@@ -920,7 +920,7 @@
     "chooseFolder": "Escolha a pasta de destino",
     "originalOnly": "Só é permitido restaurar no local original.",
     "restoreFailed": "Restauro incompleto. Verifique o destino e as permissões.",
-    "folderHint": "Os ficheiros vão para a reciclagem individualmente. Só as pastas vazias são removidas, sem restauro separado.",
+    "folderHint": "Os ficheiros vão para a reciclagem individualmente. Só as pastas vazias são removidas, sem restauro separado. Antes da reciclagem, serão revogadas as ligações de partilha destas pastas e do seu conteúdo.",
     "inspectFolder": "Verificar pastas",
     "folderPreview": "Mover {files} ficheiros para a reciclagem e remover {directories} pastas vazias.",
     "folderReview": "Verifique a pasta e a reciclagem antes de repetir. Operação {id}.",

@@ -920,7 +920,7 @@
     "chooseFolder": "Célmappa kiválasztása",
     "originalOnly": "Csak az eredeti helyre állítható vissza.",
     "restoreFailed": "Sikertelen visszaállítás. Ellenőrizze a célt és a jogosultságokat.",
-    "folderHint": "A fájlok külön kerülnek a lomtárba. Csak az üres mappákat távolítjuk el, ezek külön nem állíthatók vissza.",
+    "folderHint": "A fájlok külön kerülnek a lomtárba. Csak az üres mappákat távolítjuk el, ezek külön nem állíthatók vissza. A lomtárba helyezés előtt a mappák és tartalmuk megosztási hivatkozásai megszűnnek.",
     "inspectFolder": "Mappák ellenőrzése",
     "folderPreview": "Lomtárba kerülő fájlok: {files}. Eltávolítandó üres mappák: {directories}.",
     "folderReview": "Ismétlés előtt ellenőrizze a mappát és a lomtárat. Művelet: {id}.",

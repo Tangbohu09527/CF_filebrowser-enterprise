@@ -920,7 +920,7 @@
     "chooseFolder": "Wybierz folder docelowy",
     "originalOnly": "Można przywrócić tylko pod pierwotną ścieżką.",
     "restoreFailed": "Nie ukończono przywracania. Sprawdź cel i uprawnienia.",
-    "folderHint": "Pliki trafią do kosza osobno. Usuwane są tylko puste foldery, których nie można osobno przywrócić.",
+    "folderHint": "Pliki trafią do kosza osobno. Usuwane są tylko puste foldery, których nie można osobno przywrócić. Przed przeniesieniem do kosza linki do tych folderów i ich zawartości zostaną unieważnione.",
     "inspectFolder": "Sprawdź foldery",
     "folderPreview": "Pliki do kosza: {files}. Puste foldery do usunięcia: {directories}.",
     "folderReview": "Sprawdź folder i kosz przed ponowieniem. Operacja {id}.",

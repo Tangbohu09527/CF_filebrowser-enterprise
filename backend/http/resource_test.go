@@ -929,9 +929,14 @@ func assertAPITokenRenameState(t *testing.T, realFromPath, realToPath, expectedC
 
 func setupResourcePutTestEnv(t *testing.T) string {
 	t.Helper()
+	return setupNamedResourceTestEnv(t, "source1")
+}
+
+func setupNamedResourceTestEnv(t *testing.T, name string) string {
+	t.Helper()
 
 	tempDir := t.TempDir()
-	sourcePath := filepath.Join(tempDir, "source1")
+	sourcePath := filepath.Join(tempDir, name)
 	if err := os.MkdirAll(filepath.Join(sourcePath, "public"), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -969,7 +974,7 @@ func setupResourcePutTestEnv(t *testing.T) string {
 
 	source := &settings.Source{
 		Path: sourcePath,
-		Name: "source1",
+		Name: name,
 		Config: settings.SourceConfig{
 			ResolvedRules: settings.ResolvedRulesConfig{
 				IndexingDisabled: true,
@@ -984,7 +989,7 @@ func setupResourcePutTestEnv(t *testing.T) string {
 				sourcePath: source,
 			},
 			NameToSource: map[string]*settings.Source{
-				"source1": source,
+				name: source,
 			},
 		},
 	}

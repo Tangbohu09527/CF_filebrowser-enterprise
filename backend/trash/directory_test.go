@@ -138,3 +138,128 @@ func TestListMetadataRefreshesAfterRestoreAndPurge(t *testing.T) {
 	}
 	list("purged")
 }
+
+func TestDirectoryReceiptReconcilesChildJournalsAfterRestart(t *testing.T) {
+	for _, mode := range []string{"before-first", "midway", "child-pending", "finished"} {
+		t.Run(mode, func(t *testing.T) {
+			base := t.TempDir()
+			dir := filepath.Join(base, "catalog")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"a.txt", "b.txt"} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s, err := Open(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			initial, err := s.PreviewDirectory("catalog", acceptMember)
+			if err != nil {
+				t.Fatal(err)
+			}
+			op := DirectoryReceipt{Source: "docs", OperationID: "dir-aborted-test", OriginalPath: "catalog", Actor: "owner", ActorID: 2, DirectoryPreview: *initial}
+			if mode == "child-pending" {
+				s.beforeSave = func(i *Item) error {
+					if i.State == "trashed" {
+						return os.ErrPermission
+					}
+					return nil
+				}
+			}
+			outcome, err := s.RecycleDirectory(op, acceptMember, func(path, id string, f func() error) error {
+				if mode == "before-first" || mode == "midway" && path == "catalog/b.txt" {
+					return os.ErrPermission
+				}
+				return f()
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "child-pending" {
+				if outcome.State != "unknown" {
+					t.Fatal(outcome.State)
+				}
+			} else {
+				// Simulate a crash before saving the final directory receipt.
+				op.State = "pending"
+				if err = s.saveFolder(&op); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err = s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			check, err := Open(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer check.Close()
+			check.move = func(*os.Root, string, string) error { t.Fatal("reconciliation replayed a move"); return nil }
+			got, err := check.FolderReceipt(op.OperationID, func(r *DirectoryReceipt) bool { return r.ActorID == op.ActorID })
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "partial"
+			moved := 1
+			if mode == "before-first" {
+				moved = 0
+			}
+			if mode == "finished" {
+				want = "trashed"
+				moved = 2
+			}
+			if got.State != want || got.Moved != moved {
+				t.Fatalf("recovered %s %d, want %s %d", got.State, got.Moved, want, moved)
+			}
+			if mode != "finished" {
+				if b, e := os.ReadFile(filepath.Join(dir, "b.txt")); e != nil || string(b) != "b.txt" {
+					t.Fatal("untouched member lost")
+				}
+			}
+			again, err := check.RecycleDirectory(op, acceptMember, func(string, string, func() error) error { t.Fatal("duplicate action"); return nil })
+			if err != nil || again.State != want || again.Moved != moved {
+				t.Fatal("replay changed outcome", err)
+			}
+		})
+	}
+}
+
+func TestDirectoryPreviewAndConfirmHashTwiceAndDetectChangedBytes(t *testing.T) {
+	for _, changed := range []bool{true, false} {
+		base, s := fixture(t)
+		original := s.hashFile
+		calls := 0
+		s.hashFile = func(root *os.Root, name string) (string, os.FileInfo, error) {
+			calls++
+			return original(root, name)
+		}
+		p, err := s.PreviewDirectory("files", acceptMember)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(base, "files", "sample.txt")
+		if changed {
+			stat, e := os.Stat(file)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if e = os.WriteFile(file, make([]byte, stat.Size()), 0600); e != nil {
+				t.Fatal(e)
+			}
+			if e = os.Chtimes(file, stat.ModTime(), stat.ModTime()); e != nil {
+				t.Fatal(e)
+			}
+		}
+		r, err := s.RecycleDirectory(DirectoryReceipt{Source: "docs", OperationID: "dir-hash-check", OriginalPath: "files", Actor: "owner", ActorID: 2, DirectoryPreview: *p}, acceptMember, recordMember)
+		if changed {
+			if !errors.Is(err, ErrConflict) {
+				t.Fatal("same-length changed content not rejected", err)
+			}
+		} else if err != nil || r.State != "trashed" || calls != 2 {
+			t.Fatalf("single file used %d full hashes, error %v", calls, err)
+		}
+	}
+}

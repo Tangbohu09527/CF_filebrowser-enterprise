@@ -133,6 +133,11 @@ func TestUploadRenameReplaceDeleteFeed(t *testing.T) {
 }
 
 func TestMoveIncludesOnlyAuthorizedCounterpartOfSelectedDirectory(t *testing.T) {
+	if preview.GetService() == nil {
+		if err := preview.StartPreviewGenerator(1, t.TempDir()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	source, _, _ := createTrashFixture(t)
 	user := saveAPITokenTestUser(t, "knowledge-reader", source, users.Permissions{Browse: true, Modify: true, Create: true, Delete: true})
 	t.Setenv("FILEBROWSER_KNOWLEDGE_READER", user.Username)

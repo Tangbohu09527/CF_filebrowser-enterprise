@@ -920,7 +920,7 @@
     "chooseFolder": "Choisir le dossier de restauration",
     "originalOnly": "Restauration à l’emplacement d’origine uniquement.",
     "restoreFailed": "Restauration incomplète. Vérifiez la destination et les droits.",
-    "folderHint": "Les fichiers vont à la corbeille individuellement. Seuls les dossiers vides sont supprimés, sans restauration individuelle.",
+    "folderHint": "Les fichiers vont à la corbeille individuellement. Seuls les dossiers vides sont supprimés, sans restauration individuelle. Les liens de partage de ces dossiers et de leur contenu seront révoqués avant la mise à la corbeille.",
     "inspectFolder": "Vérifier les dossiers",
     "folderPreview": "Mettre {files} fichiers à la corbeille et retirer {directories} dossiers vides.",
     "folderReview": "Vérifiez le dossier et la corbeille avant de réessayer. Opération {id}.",

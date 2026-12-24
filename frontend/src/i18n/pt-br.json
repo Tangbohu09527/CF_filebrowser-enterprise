@@ -920,7 +920,7 @@
     "chooseFolder": "Escolha a pasta de destino",
     "originalOnly": "Só é permitido restaurar no local original.",
     "restoreFailed": "Restauração incompleto. Verifique o destino e as permissões.",
-    "folderHint": "Os arquivos vão para a lixeira individualmente. Só as pastas vazias são removidas, sem restauração separado.",
+    "folderHint": "Os arquivos vão para a lixeira individualmente. Só as pastas vazias são removidas, sem restauração separado. Os links de compartilhamento destas pastas e de seu conteúdo serão revogados antes do envio à lixeira.",
     "inspectFolder": "Verificar pastas",
     "folderPreview": "Mover {files} arquivos para a lixeira e remover {directories} pastas vazias.",
     "folderReview": "Verifique a pasta e a lixeira antes de repetir. Operação {id}.",

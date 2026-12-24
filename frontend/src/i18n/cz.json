@@ -920,7 +920,7 @@
     "chooseFolder": "Vybrat cílovou složku",
     "originalOnly": "Lze obnovit pouze na původní místo.",
     "restoreFailed": "Obnovení nedokončeno. Ověřte cíl a oprávnění.",
-    "folderHint": "Soubory se do koše přesunou jednotlivě. Odeberou se jen prázdné složky, které nelze obnovit samostatně.",
+    "folderHint": "Soubory se do koše přesunou jednotlivě. Odeberou se jen prázdné složky, které nelze obnovit samostatně. Odkazy pro sdílení těchto složek a jejich obsahu budou před přesunem do koše zrušeny.",
     "inspectFolder": "Zkontrolovat složky",
     "folderPreview": "Souborů do koše: {files}. Prázdných složek k odebrání: {directories}.",
     "folderReview": "Před opakováním ověřte složku a koš. Operace {id}.",

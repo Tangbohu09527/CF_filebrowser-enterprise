@@ -175,6 +175,36 @@ describe('directory recycle and checked restore', () => {
     expect((await checkedRestore(doc, path)).state).toBe('restored');
     expect(JSON.parse(fetchJSON.mock.calls[2][1].body)).toMatchObject({ create_parents: true, path, restore_operation_id: 'next-restore' });
   });
+  it.each(['docs/report.txt', 'docs\\report.txt', '/docs//./report.txt'])('normalizes %s for the request and confirmed 409', async path => {
+    fetchJSON.mockRejectedValueOnce({status: 409}).mockResolvedValueOnce({ ...doc, restore_attempt: attempt });
+    expect((await checkedRestore(doc, path)).state).toBe('conflict');
+    expect(JSON.parse(fetchJSON.mock.calls[0][1].body).path).toBe(doc.path);
+    expect(localStorage.length).toBe(0);
+  });
+  it('matches a previously saved relative path on readback without another write', async () => {
+    localStorage.setItem('filebrowser-restore:71:docs:trash-demo', JSON.stringify({id:'restore-demo',path:'docs/report.txt'}));
+    fetchJSON.mockResolvedValueOnce({ ...doc, state:'restored', restore_attempt:{ ...attempt,state:'restored' } });
+    expect((await checkedRestore(doc,doc.path,true)).state).toBe('restored');
+    expect(fetchJSON.mock.calls[0][1]).toBeUndefined();
+    expect(localStorage.length).toBe(0);
+  });
+  it('clears a missing attempt only after a definitive 404 and requires another click', async () => {
+    fetchJSON.mockRejectedValueOnce(new TypeError('offline')).mockRejectedValueOnce({status:503});
+    expect((await checkedRestore(doc,doc.path)).state).toBe('unknown');
+    expect(localStorage.length).toBe(1);
+    fetchJSON.mockRejectedValueOnce({status:404});
+    expect((await checkedRestore(doc,doc.path,true)).state).toBe('failed');
+    expect(localStorage.length).toBe(0);
+    expect(fetchJSON.mock.calls.filter(([,opt])=>opt?.method==='POST')).toHaveLength(1);
+    vi.stubGlobal('crypto', {randomUUID: () => 'other-restore'});
+    fetchJSON.mockResolvedValueOnce({ ...doc, state:'restored', restore_attempt:{ ...attempt,state:'restored',operation_id:'other-restore' } });
+    expect((await checkedRestore(doc,doc.path)).state).toBe('restored');
+    expect(JSON.parse(fetchJSON.mock.calls[3][1].body).restore_operation_id).toBe('other-restore');
+  });
+  it.each(['../report.txt', '//host/data', 'C:\\outside\\file', '/'])('does not turn %s into an authorized path', async path => {
+    expect((await checkedRestore(doc,path)).state).toBe('failed');
+    expect(fetchJSON).not.toHaveBeenCalled();
+  });
   it('never turns a WeChat restore into a rename', async () => {
     expect((await checkedRestore({ ...doc, original_only: true }, '/renamed')).state).toBe('failed');
     expect(fetchJSON).not.toHaveBeenCalled();

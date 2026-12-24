@@ -920,7 +920,7 @@
     "chooseFolder": "Choose a restore folder",
     "originalOnly": "This managed file can only be restored to its original path.",
     "restoreFailed": "Restore did not complete. Check the destination and permissions.",
-    "folderHint": "Review the folders first. Files are recycled individually. Only empty folders are removed and they have no separate restore record.",
+    "folderHint": "Review the folders first. Files are recycled individually. Only empty folders are removed and they have no separate restore record. Existing links to these folders and their contents will be revoked before recycling.",
     "inspectFolder": "Review folders",
     "folderPreview": "Recycle {files} files and remove {directories} empty folders.",
     "folderReview": "Check the folder and recycle records for operation {id} before retrying.",

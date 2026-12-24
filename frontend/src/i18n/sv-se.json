@@ -920,7 +920,7 @@
     "chooseFolder": "Välj mapp för återställning",
     "originalOnly": "Kan bara återställas till ursprungsplatsen.",
     "restoreFailed": "Återställningen är inte klar. Kontrollera målet och behörigheterna.",
-    "folderHint": "Filer läggs i papperskorgen var för sig. Bara tomma mappar tas bort och de kan inte återställas separat.",
+    "folderHint": "Filer läggs i papperskorgen var för sig. Bara tomma mappar tas bort och de kan inte återställas separat. Delningslänkar till dessa mappar och deras innehåll återkallas innan de flyttas till papperskorgen.",
     "inspectFolder": "Granska mappar",
     "folderPreview": "Flytta {files} filer till papperskorgen och ta bort {directories} tomma mappar.",
     "folderReview": "Kontrollera mappen och papperskorgen innan du försöker igen. Åtgärd {id}.",
