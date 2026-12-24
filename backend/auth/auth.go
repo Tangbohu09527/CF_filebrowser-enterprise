@@ -1,6 +1,10 @@
 package auth
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"strings"
@@ -40,6 +44,36 @@ func MakeSignedTokenAPI(user *users.User, name string, duration time.Duration, p
 	if _, ok := user.Tokens[name]; ok {
 		return "", users.AuthToken{}, fmt.Errorf("key already exists with same name %v ", name)
 	}
+	if !minimal && strings.HasPrefix(name, "WEB_TOKEN") {
+		return SignWebSession(user, duration, "")
+	}
+	return signToken(user, name, duration, perms, minimal, "")
+}
+
+// SignWebSession uses a fresh session for each login, including simultaneous
+// logins by the same user. Renewals keep the original server-verified session.
+func SignWebSession(user *users.User, duration time.Duration, session string) (string, users.AuthToken, error) {
+	if session == "" {
+		session = rand.Text()
+	}
+	return signToken(user, "", duration, user.Permissions, false, session)
+}
+
+// Bind only browser sessions to the current stored credential. Changing the
+// password invalidates every prior web login without touching dedicated API keys.
+// Neither the password hash nor a stable cross-session identifier is exposed.
+func webCredentialTag(user *users.User, session string) string {
+	mac := hmac.New(sha256.New, []byte(settings.Config.Auth.Key))
+	fmt.Fprintf(mac, "filebrowser-web-v1:%d:%s:%s", user.ID, session, user.Password)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func ValidWebSession(user *users.User, claim *users.AuthToken) bool {
+	return claim.WebSession != "" && claim.BelongsTo == user.ID &&
+		hmac.Equal([]byte(webCredentialTag(user, claim.WebSession)), []byte(claim.CredentialTag))
+}
+
+func signToken(user *users.User, name string, duration time.Duration, perms users.Permissions, minimal bool, session string) (string, users.AuthToken, error) {
 	now := time.Now()
 	expires := now.Add(duration)
 	// Create minimal token with only JWT standard claims
@@ -55,7 +89,10 @@ func MakeSignedTokenAPI(user *users.User, name string, duration time.Duration, p
 	if !minimal {
 		claim.Permissions = perms
 		claim.BelongsTo = user.ID
-		if !strings.HasPrefix(name, "WEB_TOKEN") {
+		if session != "" {
+			claim.WebSession = session
+			claim.CredentialTag = webCredentialTag(user, session)
+		} else {
 			claim.PermissionsVersion = users.CurrentPermissionsVersion
 			claim.Name = name
 		}

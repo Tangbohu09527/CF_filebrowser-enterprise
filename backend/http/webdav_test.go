@@ -84,9 +84,6 @@ func setupWebDAVTestEnv(t *testing.T) (string, string) {
 	store.Access.AllRules = make(access.SourceRuleMap)
 	store.Access.Groups = make(access.GroupMap)
 
-	// Set cache directory for index database
-	config.Server.CacheDir = tempDir
-
 	// Setup config with sources - update both the local config var AND the global config
 	config = &settings.Settings{
 		Server: settings.Server{

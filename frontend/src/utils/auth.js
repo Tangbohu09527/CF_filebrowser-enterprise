@@ -41,13 +41,28 @@ export async function renew() {
     method: "POST",
     credentials: 'same-origin', // Cookie is sent automatically, backend renews it
   });
-  const body = await res.text();
-  if (res.status === 200) {
-    mutations.setSession(generateRandomCode(8));
-    // Backend sets the new cookie, no state management needed
-  } else {
-    throw new Error(body);
+  if (!res.ok) throw new Error('Session renewal unavailable');
+}
+
+// Background polls and long-lived hidden tabs must not keep a login alive.
+// A failed refresh never replays a file operation or starts a renewal timer.
+export function trackWebActivity(doc = document, refresh = renew) {
+  const events = ['pointerdown', 'keydown', 'wheel'];
+  let next = 0;
+  async function active(event) {
+    if (!event.isTrusted || doc.hidden || Date.now() < next || globalVars.noAuth ||
+        !state.user?.username || state.user.username === 'anonymous' || getters.isShare()) return;
+    next = Date.now() + 30 * 60 * 1000;
+    try {
+      await refresh();
+    } catch {
+      next = Date.now() + 60 * 1000;
+    }
   }
+  for (const name of events) doc.addEventListener(name, active, { passive: true, capture: true });
+  return () => {
+    for (const name of events) doc.removeEventListener(name, active, true);
+  };
 }
 
 export function generateRandomCode(length) {

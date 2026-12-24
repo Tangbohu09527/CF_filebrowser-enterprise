@@ -999,7 +999,7 @@ func SetDefaults(generate bool) Settings {
 		},
 		Auth: Auth{
 			AdminUsername:        "admin",
-			TokenExpirationHours: 2,
+			TokenExpirationHours: 7 * 24,
 			Methods: LoginMethods{
 				PasswordAuth: PasswordAuthConfig{
 					Enabled:   true,

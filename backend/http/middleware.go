@@ -45,6 +45,7 @@ type requestContext struct {
 	shareArchive          []publicShareArchiveEntry
 	fileInfo              iteminfo.ExtendedFileInfo
 	token                 string
+	webSession            string
 	share                 *share.Link
 	ctx                   context.Context
 	MaxBandwidth          int
@@ -739,53 +740,6 @@ func withAdminHelper(fn handleFunc) handleFunc {
 	})
 }
 
-// extractUserFromExpiredToken attempts to extract user information from an expired token
-// This is used by withOrWithoutUserHelper to get user context even when tokens are expired
-func extractUserFromExpiredToken(r *http.Request, data *requestContext) *users.User {
-	if config.Auth.Methods.NoAuth {
-		user, err := store.Users.Get(uint(1))
-		if err != nil {
-			logger.Errorf("no auth: %v", err)
-			return nil
-		}
-		return user
-	}
-
-	keyFunc := func(token *jwt.Token) (interface{}, error) {
-		return []byte(config.Auth.Key), nil
-	}
-
-	tokenString, err := extractToken(r)
-	if err != nil {
-		return nil
-	}
-
-	data.token = tokenString
-	var tk users.AuthToken
-	token, err := jwt.ParseWithClaims(tokenString, &tk, keyFunc)
-	if err != nil {
-		return nil
-	}
-
-	if !token.Valid {
-		return nil
-	}
-
-	// Token is valid (but might be expired or revoked)
-	// Try to get the user regardless of expiration status
-	user, err := store.Users.Get(tk.BelongsTo)
-	if err != nil {
-		logger.Errorf("Failed to get user with ID %v: %v", tk.BelongsTo, err)
-		return nil
-	}
-
-	if user.Username == "" {
-		return nil
-	}
-
-	return user
-}
-
 // withOrWithoutUserHelper is a middleware that tries to authenticate a user.
 // If authentication is successful, the user is added to the request context.
 // If authentication fails, the request continues without a user.
@@ -808,19 +762,9 @@ func withOrWithoutUserHelper(fn handleFunc) handleFunc {
 			return fn(w, r, data)
 		}
 
-		// Authentication failed, but try to extract user info from expired tokens
+		// Optional routes must not rehydrate a rejected browser identity.
 		if status == http.StatusUnauthorized || status == http.StatusForbidden {
-			// Try to extract user info from potentially expired token
-			userFromExpiredToken := extractUserFromExpiredToken(r, data)
-			if userFromExpiredToken != nil {
-				data.user = userFromExpiredToken
-				if data.share != nil {
-					data.user.CustomTheme = data.share.ShareTheme
-				}
-				setUserInResponseWriter(w, data.user)
-				return fn(w, r, data)
-			}
-
+			data.webSession = ""
 			// No valid token or user found, fall back to anonymous
 			data.user = &users.User{Username: "anonymous"}
 			settings.ApplyUserDefaults(data.user)
@@ -963,10 +907,6 @@ func withUserHelper(fn handleFunc) handleFunc {
 		if tk.RegisteredClaims.ExpiresAt == nil {
 			return http.StatusUnauthorized, fmt.Errorf("token is invalid or revoked")
 		}
-		// Check if token is about to expire for renewal header
-		if tk.RegisteredClaims.ExpiresAt.Unix() < time.Now().Add(time.Minute*30).Unix() {
-			w.Header().Add("X-Renew-Token", "true")
-		}
 		// Check if token is minimal/stateful (no BelongsTo in claim)
 		minimalToken := tk.BelongsTo == 0
 		if minimalToken {
@@ -1033,11 +973,17 @@ func withUserHelper(fn handleFunc) handleFunc {
 					data.directShare = requestUser.Permissions.ShareDirect
 				}
 				data.user = &requestUser
+			} else {
+				if !auth.ValidWebSession(data.user, &tk) || auth.IsRevokedApiToken(store.Access, "web:"+tk.WebSession) {
+					return http.StatusUnauthorized, errors.ErrUnauthorized
+				}
+				data.webSession = tk.WebSession
 			}
 		}
 
-		// Set cookie. Some clients like gvfs relies on it for concurrent uploads
-		if tk.RegisteredClaims.ExpiresAt != nil {
+		// Do not echo an old browser cookie over a concurrent renewal or
+		// logout. Legacy non-browser clients still use the API cookie.
+		if data.webSession == "" {
 			setSessionCookie(w, r, data.token, tk.RegisteredClaims.ExpiresAt.Time)
 		}
 		setUserInResponseWriter(w, data.user)
@@ -1079,12 +1025,13 @@ func getJwtUser(w http.ResponseWriter, r *http.Request, data *requestContext, fn
 	// Generate a FileBrowser session token for JWT users if they don't have one
 	if data.token == "" {
 		expires := time.Hour * time.Duration(config.Auth.TokenExpirationHours)
-		tokenString, _, err := auth.MakeSignedTokenAPI(user, "WEB_TOKEN_"+utils.InsecureRandomIdentifier(4), expires, user.Permissions, false)
+		tokenString, claim, err := auth.SignWebSession(user, expires, "")
 		if err != nil {
 			logger.Errorf("Failed to generate token for JWT user %s: %v", username, err)
 			return http.StatusInternalServerError, fmt.Errorf("failed to generate token")
 		}
 		data.token = tokenString
+		data.webSession = claim.WebSession
 	}
 
 	// Call the handler function, passing in the context (or return OK if no handler)
@@ -1108,12 +1055,13 @@ func getProxyUser(w http.ResponseWriter, r *http.Request, data *requestContext, 
 	// Generate a token for proxy users if they don't have one
 	if data.token == "" {
 		expires := time.Hour * time.Duration(config.Auth.TokenExpirationHours)
-		tokenString, _, err := auth.MakeSignedTokenAPI(user, "WEB_TOKEN_"+utils.InsecureRandomIdentifier(4), expires, user.Permissions, false)
+		tokenString, claim, err := auth.SignWebSession(user, expires, "")
 		if err != nil {
 			logger.Errorf("Failed to generate token for proxy user %s: %v", proxyUser, err)
 			return http.StatusInternalServerError, fmt.Errorf("failed to generate token")
 		}
 		data.token = tokenString
+		data.webSession = claim.WebSession
 	}
 	// Call the handler function, passing in the context (or return OK if no handler)
 	if fn == nil {

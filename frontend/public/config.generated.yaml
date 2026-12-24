@@ -63,7 +63,7 @@ server:
     startupIntegrityCheck: "quickCheck"   # the method used to check the integrity of the index database on startup (default: quickCheck)  validate:omitempty,oneof=quickCheck probe off
   disableWebDAV: false                    # disable webdav support (default: false)
 auth:
-  tokenExpirationHours: 2                 # time in hours each web UI session token is valid for. Default is 2 hours.
+  tokenExpirationHours: 168               # time in hours each web UI session token is valid for. Default is 168 hours (7 days).
   methods:
     proxy:                                #  validate:omitempty
       enabled: false                      # whether to enable this authentication method.
@@ -135,9 +135,6 @@ frontend:
   disableDefaultLinks: false              # disable default links in the sidebar
   disableUsedPercentage: false            # disable used percentage for the sources in the sidebar
   externalLinks:
-    - text: "(untracked)"                 # the text to display on the link  validate:required
-      title: "untracked"                  # the title to display on hover
-      url: "https://github.com/gtsteffaniak/filebrowser/releases/" # the url to link to  validate:required
     - text: "Help"                        # the text to display on the link  validate:required
       title: ""                           # the title to display on hover
       url: "help prompt"                  # the url to link to  validate:required
@@ -176,7 +173,7 @@ userDefaults:
     singleClick: false                    # open directory on single click, also enables middle click to open in new tab
     hideFileExt: ""                       # space separated list of file extensions to hide in UI
     showCopyPath: false                   # show copy path button in the context menu
-    deleteAfterArchive: true              # delete source files after successful creation/extraction of archives
+    deleteAfterArchive: false             # legacy preference, ignored; archives and originals are always kept
     viewMode: "normal"                    # view mode to use: eg. normal, list, grid, or compact
     gallerySize: 3                        # 0-9 - the size of the gallery thumbnails
   preview:
