@@ -2,9 +2,11 @@ package trash
 
 import (
 	"encoding/json"
+	"github.com/gtsteffaniak/filebrowser/backend/adapters/fs/fileutils"
 	"io"
 	"os"
 	"path"
+	"strings"
 	"time"
 )
 
@@ -122,4 +124,47 @@ func (s *Store) rejectRestore(item *Item, code string, cause error) (*Item, erro
 		return nil, ErrUncertain
 	}
 	return item, cause
+}
+
+// Check every missing component first. Existing ancestors can include a
+// SourceScope root that the caller may traverse but must never manufacture.
+func (s *Store) ensureParents(dest string, allowed func(string) bool) error {
+	var missing []string
+	current := ""
+	parts := strings.Split(dest, "/")
+	for _, part := range parts[:len(parts)-1] {
+		current = path.Join(current, part)
+		info, err := s.root.Lstat(current)
+		if os.IsNotExist(err) {
+			if !allowed(current) {
+				return os.ErrPermission
+			}
+			missing = append(missing, current)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return ErrInvalid
+		}
+	}
+	for _, folder := range missing {
+		if !allowed(folder) {
+			return os.ErrPermission
+		}
+		parent, name, err := safeParent(s.root, folder)
+		if err != nil {
+			return err
+		}
+		err = parent.Mkdir(name, fileutils.EffectiveDirPerm())
+		if err == nil {
+			err = syncDir(parent, ".")
+		}
+		parent.Close()
+		if err != nil && !os.IsExist(err) {
+			return err
+		}
+	}
+	return nil
 }

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({ bulkDelete: vi.fn(), bulkDeletePublic: vi.fn(), isShare: vi.fn(() => false) }));
+vi.mock('@/api/trash', () => ({ previewFolder: vi.fn() }));
 vi.mock('@/api', () => ({ resourcesApi: { bulkDelete: mocks.bulkDelete, bulkDeletePublic: mocks.bulkDeletePublic } }));
 vi.mock('@/utils/buttons', () => ({ default: { loading: vi.fn(), done: vi.fn(), success: vi.fn() } }));
 vi.mock('@/store', () => ({ state: { req: {}, navigation: {} }, getters: { isShare: mocks.isShare, isPreviewView: () => false }, mutations: { closeTopPrompt: vi.fn(), setReload: vi.fn(), resetSelected: vi.fn() } }));
@@ -12,6 +13,7 @@ vi.mock('@/store/eventBus', () => ({ eventBus: { emit: vi.fn() } }));
 vi.mock('@/utils/url', () => ({ default: {} }));
 
 import DeletePrompt from './Delete.vue';
+import { previewFolder } from '@/api/trash';
 
 const file = { source: 'source1', path: '/synthetic.png', type: 'image/png' };
 function prompt(items = [file]) {
@@ -49,5 +51,18 @@ describe('original Web delete prompt uses recycle actions', () => {
     expect(mocks.bulkDelete.mock.calls[1][0]).toEqual([{ ...folder, isDir: undefined }]);
     expect(instance.succeededItems).toEqual([file]);
     expect(instance.failedItems).toHaveLength(1);
+  });
+
+  it('always previews a folder before a separately confirmed recycle', async () => {
+    const folder = { source: 'source1', path: '/catalog', type: 'directory' };
+    const preview = { files: 2, directories: 1, snapshot: 'a'.repeat(64) };
+    previewFolder.mockResolvedValue(preview);
+    mocks.bulkDelete.mockResolvedValue({ succeeded: [folder], failed: [] });
+    const model = { ...prompt([folder]), ...DeletePrompt.methods, hasFolders: true };
+    await model.submit();
+    expect(mocks.bulkDelete).not.toHaveBeenCalled();
+    expect(previewFolder).toHaveBeenCalledWith(folder);
+    await model.submit();
+    expect(mocks.bulkDelete).toHaveBeenCalledWith([{ ...folder, isDir: undefined, preview }]);
   });
 });

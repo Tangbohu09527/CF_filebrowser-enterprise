@@ -129,7 +129,7 @@ export default {
       return window.location.hash !== "#edit" && state.user.permissions.modify;
     },
     showDelete() {
-      return state.user.permissions.modify && getters.currentView() === "preview";
+      return !this.isShare && state.user.permissions.delete && getters.currentView() === "preview";
     },
     showSave() {
       return getters.currentView() === "editor" && state.user.permissions.modify;

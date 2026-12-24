@@ -6,6 +6,8 @@ vi.mock('@/utils/url', () => ({ getApiPath: (endpoint, params) => `/api/${endpoi
 vi.mock('./utils', () => ({ fetchJSON: vi.fn() }));
 
 import { fetchJSON } from './utils';
+import { state } from '@/store';
+import { checkedRestore, previewFolder } from './trash';
 import { listTrash, previewTrashPurge, purgeTrash, restoreTrash, setTrashRetention, trashFiles } from './trash';
 
 const file = { source: 'source1', path: '/images/synthetic.jpg', type: 'image/jpeg' };
@@ -138,5 +140,56 @@ describe('durable Web recycle actions', () => {
     fetchJSON.mockResolvedValueOnce({ total: 2, size: 16, snapshot: 'new-id-set', items: [{ operation_id: 'second-operation', size: 9 }] });
     await expect(previewTrashPurge('source1')).rejects.toThrow('trash.purgePreviewChanged');
     expect(fetchJSON).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('directory recycle and checked restore', () => {
+  const doc = { source: 'docs', operation_id: 'trash-demo', path: '/docs/report.txt', state: 'trashed' };
+  const attempt = { trash_operation_id: doc.operation_id, operation_id: 'restore-demo', path: doc.path, state: 'failed', error_code: 'target_exists' };
+  const folder = { source: 'docs', path: '/docs', type: 'directory' };
+  const snapshot = 'a'.repeat(64);
+  beforeEach(() => {
+    localStorage.clear();
+    vi.resetAllMocks();
+    state.user.permissions = { admin: true, browse: true, delete: true };
+    vi.stubGlobal('crypto', { randomUUID: () => 'restore-demo' });
+  });
+  afterEach(() => {
+    delete state.user.permissions;
+    vi.unstubAllGlobals();
+  });
+  it('does not treat every conflict as an editable duplicate name', async () => {
+    fetchJSON.mockRejectedValueOnce({ status: 409 }).mockResolvedValueOnce({ ...doc, restore_attempt: { ...attempt, operation_id: 'different' } });
+    expect((await checkedRestore(doc, doc.path)).state).toBe('unknown');
+    expect(fetchJSON.mock.calls[1][0]).toContain('restore_operation_id=restore-demo');
+    fetchJSON.mockResolvedValueOnce({ ...doc, restore_attempt: attempt });
+    expect((await checkedRestore(doc, doc.path)).state).toBe('conflict');
+    expect(fetchJSON.mock.calls.filter(([, options]) => options?.method === 'POST')).toHaveLength(1);
+  });
+  it('allows an immediate rename after checking a definitive collision', async () => {
+    fetchJSON.mockRejectedValueOnce({ status: 409 }).mockResolvedValueOnce({ ...doc, restore_attempt: attempt });
+    expect((await checkedRestore(doc, doc.path)).state).toBe('conflict');
+    vi.stubGlobal('crypto', { randomUUID: () => 'next-restore' });
+    const path = '/other/renamed.txt';
+    fetchJSON.mockResolvedValueOnce({ ...doc, state: 'restored', restore_attempt: { ...attempt, path, state: 'restored', operation_id: 'next-restore' } });
+    expect((await checkedRestore(doc, path)).state).toBe('restored');
+    expect(JSON.parse(fetchJSON.mock.calls[2][1].body)).toMatchObject({ create_parents: true, path, restore_operation_id: 'next-restore' });
+  });
+  it('never turns a WeChat restore into a rename', async () => {
+    expect((await checkedRestore({ ...doc, original_only: true }, '/renamed')).state).toBe('failed');
+    expect(fetchJSON).not.toHaveBeenCalled();
+  });
+  it('keeps directory receipts separate and checks unknown results before any replay', async () => {
+    fetchJSON.mockResolvedValueOnce({ files: 2, directories: 1, snapshot });
+    const preview = await previewFolder(folder);
+    fetchJSON.mockRejectedValueOnce(new TypeError('interrupted'));
+    const result = await trashFiles([{ ...folder, preview }]);
+    expect(result.failed).toHaveLength(1);
+    expect(JSON.parse(fetchJSON.mock.calls[1][1].body)).toMatchObject({ snapshot, operation_id: 'restore-demo' });
+    fetchJSON.mockResolvedValueOnce({ ...folder, operation_id: 'restore-demo', state: 'trashed', moved: 2 });
+    const check = await trashFiles([{ ...folder, preview }]);
+    expect(check.succeeded).toHaveLength(1);
+    expect(fetchJSON.mock.calls[2][0]).toContain('/trash/directories/restore-demo?source=docs');
+    expect(fetchJSON.mock.calls.filter(([, options]) => options?.method === 'POST')).toHaveLength(1);
   });
 });

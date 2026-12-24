@@ -445,6 +445,13 @@ func (s *Store) syncMove(oldPath, newPath string) error {
 }
 
 func (s *Store) Restore(id, restoreID, destination string, actorID uint, actor string) (*Item, error) {
+	return s.RestoreWithParents(id, restoreID, destination, actorID, actor, nil)
+}
+
+// RestoreWithParents creates only explicitly authorized missing parents. Old
+// clients retain the requirement for an existing directory. Never recreate a
+// parent on a replay, a changed payload, or a conflicting restore ID.
+func (s *Store) RestoreWithParents(id, restoreID, destination string, actorID uint, actor string, allowParent func(string) bool) (*Item, error) {
 	if !ValidID(restoreID) || !validFile(destination) {
 		return nil, ErrInvalid
 	}
@@ -476,15 +483,20 @@ func (s *Store) Restore(id, restoreID, destination string, actorID uint, actor s
 	} else if !os.IsNotExist(err) {
 		return s.rejectRestore(item, "target_unavailable", err)
 	}
+	payloadHash, payloadInfo, checksumErr := s.checksum(contentPath(id))
+	if checksumErr != nil || payloadInfo.Size() != item.Size || payloadHash != item.SHA256 {
+		return s.requireReconciliation(item, "integrity_conflict")
+	}
+	if allowParent != nil {
+		if err = s.ensureParents(destination, allowParent); err != nil {
+			return s.rejectRestore(item, "invalid_destination", err)
+		}
+	}
 	parent, _, err := safeParent(s.root, destination)
 	if err != nil {
 		return s.rejectRestore(item, "invalid_destination", err)
 	}
 	parent.Close()
-	payloadHash, payloadInfo, checksumErr := s.checksum(contentPath(id))
-	if checksumErr != nil || payloadInfo.Size() != item.Size || payloadHash != item.SHA256 {
-		return s.requireReconciliation(item, "integrity_conflict")
-	}
 	item.State = "pending_restore"
 	if err = s.save(item); err != nil {
 		return nil, ErrUncertain

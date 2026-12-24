@@ -616,6 +616,7 @@ export default {
       return url.base64Encode(name);
     },
     showDeletePrompt() {
+      if (getters.isShare() || !state.user?.permissions?.delete) return;
       const items = [];
       for (const index of state.selected) {
         const item = state.req.items[index];
