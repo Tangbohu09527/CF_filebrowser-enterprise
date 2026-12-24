@@ -35,6 +35,12 @@ func appendNameGlobSQL(query string, args []interface{}, patterns []string, join
 	return query + " AND (" + strings.Join(parts, join) + ")", args
 }
 
+// A scope is a literal directory even when the user searches with wildcards.
+// Only the filename terms may contain active GLOB expressions.
+func scopePattern(scope string) string {
+	return strings.NewReplacer("[", "[[]", "*", "[*]", "?", "[?]").Replace(scope) + "*"
+}
+
 // SearchItems queries the database for items matching the search criteria for a single source.
 // When nameGlobPatterns is non-empty (and largest is false), rows are restricted with SQLite name GLOB ... OR ....
 // Returns rows that can be iterated to scan search results.
@@ -50,7 +56,7 @@ func (db *IndexDB) SearchItems(source string, scope string, largest bool, nameGl
 	if scope != "" {
 		// Use GLOB for prefix matching which is supported by SQLite and efficient
 		query += " AND path GLOB ?"
-		args = append(args, scope+"*")
+		args = append(args, scopePattern(scope))
 	}
 
 	if !largest && len(nameGlobPatterns) > 0 {
@@ -100,7 +106,7 @@ func (db *IndexDB) SearchItemsMultiSource(sources []string, sourceScopes map[str
 		if hasScope && scope != "" {
 			// Source has a scope - filter by it
 			scopeConditions = append(scopeConditions, "(source = ? AND path GLOB ?)")
-			args = append(args, source, scope+"*")
+			args = append(args, source, scopePattern(scope))
 		} else {
 			// Source has no scope or empty scope - include all paths for this source
 			// The source IN clause already filters by source, so we just need to ensure

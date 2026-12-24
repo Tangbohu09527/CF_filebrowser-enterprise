@@ -1,15 +1,16 @@
 package indexing
 
 import (
+	"errors"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gtsteffaniak/filebrowser/backend/common/utils"
+	dbsql "github.com/gtsteffaniak/filebrowser/backend/database/sql"
 	"github.com/gtsteffaniak/filebrowser/backend/indexing/iteminfo"
 	"github.com/gtsteffaniak/go-cache/cache"
-	"github.com/gtsteffaniak/go-logger/logger"
 )
 
 var SearchResultsCache = cache.NewCache[[]string](15 * time.Second)
@@ -28,103 +29,105 @@ type SearchResult struct {
 	Source     string `json:"source"`
 }
 
-// Search parses query and delegates to SearchParsed (legacy / tests).
-func (idx *Index) Search(search string, scope string, sourceSession string, largest bool, limit int, olderThanUnix, newerThanUnix int64, useWildcard bool) []*SearchResult {
-	return idx.SearchParsed(iteminfo.ParseSearch(search), scope, sourceSession, largest, limit, olderThanUnix, newerThanUnix, useWildcard)
+// Search retains the legacy convenience signature. The HTTP boundary uses
+// SearchQuery.Run so index failures can never be reported as an empty list.
+func (idx *Index) Search(search, scope, sourceSession string, largest bool, limit int, olderThanUnix, newerThanUnix int64, useWildcard bool) []*SearchResult {
+	q := SearchQuery{Options: iteminfo.ParseSearch(search), Sources: []string{idx.Name}, Scopes: map[string]string{idx.Name: scope}, Session: sourceSession, Largest: largest, Limit: limit, Wildcard: useWildcard}
+	q.Options.ModifiedOlderThan = olderThanUnix
+	q.Options.ModifiedNewerThan = newerThanUnix
+	rows, _ := q.run(idx.db)
+	return rows
 }
 
-// SearchParsed runs indexing search using pre-built options (e.g. repeated HTTP term parameters plus filter prefix).
-func (idx *Index) SearchParsed(baseOpts iteminfo.SearchOptions, scope string, sourceSession string, largest bool, limit int, olderThanUnix, newerThanUnix int64, useWildcard bool) []*SearchResult {
-	scope = utils.AddTrailingSlashIfNotExists(scope)
+type SearchQuery struct {
+	Options  iteminfo.SearchOptions
+	Sources  []string
+	Scopes   map[string]string
+	Session  string
+	Largest  bool
+	Limit    int
+	Wildcard bool
+	Visible  func(*SearchResult) bool
+}
 
-	runningHash := utils.InsecureRandomIdentifier(4)
-	sessionInProgress.Store(sourceSession, runningHash)
+var ErrSearchSuperseded = errors.New("search superseded")
 
-	searchOptions := baseOpts
-	if olderThanUnix > 0 {
-		searchOptions.ModifiedOlderThan = olderThanUnix
+func (q SearchQuery) Run() ([]*SearchResult, error) { return q.run(GetIndexDB()) }
+
+func (q SearchQuery) run(db *dbsql.IndexDB) ([]*SearchResult, error) {
+	if db == nil || len(q.Sources) == 0 {
+		return nil, errors.New("search index unavailable")
 	}
-	if newerThanUnix > 0 {
-		searchOptions.ModifiedNewerThan = newerThanUnix
+	// A unique pointer prevents an older request from deleting a newer one.
+	ticket := new(byte)
+	if q.Session != "" {
+		sessionInProgress.Store(q.Session, ticket)
+		defer sessionInProgress.CompareAndDelete(q.Session, ticket)
 	}
-
-	results := make(map[string]*SearchResult)
-	count := 0
-
-	if largest && len(searchOptions.Terms) == 0 {
-		searchOptions.Terms = []string{""}
+	scopes := make(map[string]string, len(q.Sources))
+	for _, source := range q.Sources {
+		scopes[source] = utils.AddTrailingSlashIfNotExists(q.Scopes[source])
 	}
-
-	nameGlobPatterns := nameGlobPatternsForSearch(searchOptions, useWildcard, largest)
-	globAnd := useWildcard && searchOptions.MatchAllTerms
-
-	rows, err := idx.db.SearchItems(idx.Name, scope, largest, nameGlobPatterns, globAnd)
+	if q.Largest && len(q.Options.Terms) == 0 {
+		q.Options.Terms = []string{""}
+	}
+	patterns := nameGlobPatternsForSearch(q.Options, q.Wildcard, q.Largest)
+	rows, err := db.SearchItemsMultiSource(q.Sources, scopes, q.Largest, patterns, q.Wildcard && q.Options.MatchAllTerms)
 	if err != nil {
-		return []*SearchResult{}
+		return nil, err
 	}
 	defer rows.Close()
-
+	results := make([]*SearchResult, 0)
 	for rows.Next() {
-		value, found := sessionInProgress.Load(sourceSession)
-		if !found || value != runningHash {
-			return []*SearchResult{}
+		if q.Session != "" {
+			if active, _ := sessionInProgress.Load(q.Session); active != ticket {
+				return nil, ErrSearchSuperseded
+			}
 		}
-
-		if limit > 0 && count >= limit {
-			break
+		var source, filename, name, kind string
+		var size, modified int64
+		var dir, preview bool
+		if err = rows.Scan(&source, &filename, &name, &size, &modified, &kind, &dir, &preview); err != nil {
+			return nil, err
 		}
-
-		var path string
-		var name string
-		var size int64
-		var modTime int64
-		var mimeType string
-		var isDir bool
-		var hasPreview bool
-
-		if err := rows.Scan(&path, &name, &size, &modTime, &mimeType, &isDir, &hasPreview); err != nil {
-			logger.Errorf("Failed to scan search result row: %v", err)
+		if !strings.HasPrefix(filename, scopes[source]) || utils.IsReservedStoragePath(filename) {
 			continue
 		}
-
-		item := iteminfo.ItemInfo{
-			Name:       name,
-			Size:       size,
-			ModTime:    time.Unix(modTime, 0),
-			Type:       mimeType,
-			HasPreview: hasPreview,
+		item := iteminfo.ItemInfo{Name: name, Size: size, ModTime: time.Unix(modified, 0), Type: kind, HasPreview: preview}
+		if !itemMatchesSearchFilters(item, dir, q.Options, q.Largest, q.Wildcard, patterns) {
+			continue
 		}
-
-		matches := itemMatchesSearchFilters(item, isDir, searchOptions, largest, useWildcard, nameGlobPatterns)
-
-		if matches {
-			resType := mimeType
-			if isDir {
-				resType = "directory"
-			}
-
-			results[path] = &SearchResult{
-				Path:       path,
-				Type:       resType,
-				Size:       size,
-				Modified:   item.ModTime.Format(time.RFC3339),
-				HasPreview: hasPreview,
-				Source:     idx.Name,
-			}
-			count++
+		if dir {
+			kind = "directory"
+		}
+		hit := &SearchResult{Path: filename, Type: kind, Size: size, Modified: item.ModTime.Format(time.RFC3339), HasPreview: preview, Source: source}
+		if q.Visible != nil && !q.Visible(hit) {
+			continue
+		}
+		results = append(results, hit)
+		if q.Limit > 0 && len(results) >= q.Limit {
+			break
 		}
 	}
-
-	sortedKeys := make([]*SearchResult, 0, len(results))
-	for _, v := range results {
-		sortedKeys = append(sortedKeys, v)
+	if err = rows.Err(); err != nil {
+		return nil, err
 	}
-	sort.Slice(sortedKeys, func(i, j int) bool {
-		parts1 := strings.Split(sortedKeys[i].Path, "/")
-		parts2 := strings.Split(sortedKeys[j].Path, "/")
-		return len(parts1) < len(parts2)
-	})
-	return sortedKeys
+	if err = rows.Close(); err != nil {
+		return nil, err
+	}
+	if !q.Largest {
+		sort.Slice(results, func(i, j int) bool {
+			a, b := results[i], results[j]
+			if x, y := strings.Count(a.Path, "/"), strings.Count(b.Path, "/"); x != y {
+				return x < y
+			}
+			if a.Source != b.Source {
+				return a.Source < b.Source
+			}
+			return a.Path < b.Path
+		})
+	}
+	return results, nil
 }
 
 func itemMatchesSearchFilters(item iteminfo.ItemInfo, isDir bool, searchOptions iteminfo.SearchOptions, largest, useWildcard bool, nameGlobPatterns []string) bool {
@@ -195,115 +198,11 @@ func searchDateMatches(modUnix int64, opts iteminfo.SearchOptions) bool {
 	return true
 }
 
-// SearchMultiSources parses query and delegates to SearchMultiSourcesParsed.
+// SearchMultiSources retains the existing non-HTTP helper.
 func SearchMultiSources(search string, sources []string, sourceScopes map[string]string, sourceSession string, largest bool, limit int, olderThanUnix, newerThanUnix int64, useWildcard bool) []*SearchResult {
-	return SearchMultiSourcesParsed(iteminfo.ParseSearch(search), sources, sourceScopes, sourceSession, largest, limit, olderThanUnix, newerThanUnix, useWildcard)
-}
-
-// SearchMultiSourcesParsed searches multiple sources using pre-built options.
-func SearchMultiSourcesParsed(baseOpts iteminfo.SearchOptions, sources []string, sourceScopes map[string]string, sourceSession string, largest bool, limit int, olderThanUnix, newerThanUnix int64, useWildcard bool) []*SearchResult {
-	if len(sources) == 0 {
-		return []*SearchResult{}
-	}
-
-	db := GetIndexDB()
-	if db == nil {
-		return []*SearchResult{}
-	}
-
-	normalizedScopes := make(map[string]string)
-	for source, scope := range sourceScopes {
-		normalizedScopes[source] = utils.AddTrailingSlashIfNotExists(scope)
-	}
-
-	runningHash := utils.InsecureRandomIdentifier(4)
-	sessionInProgress.Store(sourceSession, runningHash)
-
-	searchOptions := baseOpts
-	if olderThanUnix > 0 {
-		searchOptions.ModifiedOlderThan = olderThanUnix
-	}
-	if newerThanUnix > 0 {
-		searchOptions.ModifiedNewerThan = newerThanUnix
-	}
-
-	results := make(map[string]*SearchResult)
-	count := 0
-
-	if largest && len(searchOptions.Terms) == 0 {
-		searchOptions.Terms = []string{""}
-	}
-
-	nameGlobPatterns := nameGlobPatternsForSearch(searchOptions, useWildcard, largest)
-	globAnd := useWildcard && searchOptions.MatchAllTerms
-
-	rows, err := db.SearchItemsMultiSource(sources, normalizedScopes, largest, nameGlobPatterns, globAnd)
-	if err != nil {
-		return []*SearchResult{}
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		value, found := sessionInProgress.Load(sourceSession)
-		if !found || value != runningHash {
-			return []*SearchResult{}
-		}
-
-		if limit > 0 && count >= limit {
-			break
-		}
-
-		var source string
-		var path string
-		var name string
-		var size int64
-		var modTime int64
-		var mimeType string
-		var isDir bool
-		var hasPreview bool
-
-		if err := rows.Scan(&source, &path, &name, &size, &modTime, &mimeType, &isDir, &hasPreview); err != nil {
-			logger.Errorf("Failed to scan search result row: %v", err)
-			continue
-		}
-
-		item := iteminfo.ItemInfo{
-			Name:       name,
-			Size:       size,
-			ModTime:    time.Unix(modTime, 0),
-			Type:       mimeType,
-			HasPreview: hasPreview,
-		}
-
-		matches := itemMatchesSearchFilters(item, isDir, searchOptions, largest, useWildcard, nameGlobPatterns)
-
-		if matches {
-			resType := mimeType
-			if isDir {
-				resType = "directory"
-			}
-
-			key := source + ":" + path
-			results[key] = &SearchResult{
-				Path:       path,
-				Type:       resType,
-				Size:       size,
-				Modified:   item.ModTime.Format(time.RFC3339),
-				HasPreview: hasPreview,
-				Source:     source,
-			}
-			count++
-		}
-	}
-
-	sortedKeys := make([]*SearchResult, 0, len(results))
-	for _, v := range results {
-		sortedKeys = append(sortedKeys, v)
-	}
-	sort.Slice(sortedKeys, func(i, j int) bool {
-		parts1 := strings.Split(sortedKeys[i].Path, "/")
-		parts2 := strings.Split(sortedKeys[j].Path, "/")
-		return len(parts1) < len(parts2)
-	})
-	return sortedKeys
+	q := SearchQuery{Options: iteminfo.ParseSearch(search), Sources: sources, Scopes: sourceScopes, Session: sourceSession, Largest: largest, Limit: limit, Wildcard: useWildcard}
+	q.Options.ModifiedOlderThan = olderThanUnix
+	q.Options.ModifiedNewerThan = newerThanUnix
+	rows, _ := q.Run()
+	return rows
 }

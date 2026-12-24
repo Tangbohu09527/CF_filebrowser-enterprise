@@ -76,10 +76,11 @@ export async function search(base, sources, query, largest = false, extraParams 
     const apiPath = getApiPath("tools/search", params);
     const res = await fetchURL(apiPath);
     const data = await res.json();
-
+    if (!Array.isArray(data)) throw new Error("Invalid search response");
+    extraParams.onLimit?.(res.headers.get("X-Search-Truncated") === "true");
     return data;
   } catch (err) {
-    notify.showError(err.message || "Error occurred during search");
+    if (!extraParams.onLimit) notify.showError(err.message || "Error occurred during search");
     throw err;
   }
 }

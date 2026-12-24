@@ -242,8 +242,7 @@
     "f2": "rename file",
     "f1": "show help prompt",
     "slash": "activate search",
-    "description": "You can view the basic naviagation options below. For additional information, please visit",
-    "wiki": "FileBrowser Quantum Official Docs",
+    "description": "Keyboard shortcuts for navigating and managing files.",
     "altArrowUp": "Go to parent folder",
     "altArrowDown": "Open selected file/folder",
     "media": {
@@ -462,11 +461,14 @@
     "confirmPasswordToSaveUser": "Enter your current password to save these user changes."
   },
   "search": {
-    "searchContext": "Search Context: {context}",
+    "unavailable": "Search is unavailable. Check the index or try again later.",
+    "truncated": "Showing the first {count} results. Narrow the folder or add search terms.",
+    "allScopes": "All accessible sources",
+    "searchContext": "Search scope: {context}",
     "onlyFolders": "Only Folders",
     "onlyFiles": "Only Files",
-    "notEnoughCharacters": "Not enough characters to search (min {minSearchLength})",
-    "typeToSearch": "Start typing {minSearchLength} or more characters to begin searching.",
+    "notEnoughCharacters": "Enter a Han character or at least {minSearchLength} other characters.",
+    "typeToSearch": "Enter a Han character or {minSearchLength} other characters to search.",
     "noResults": "No results found.",
     "smallerThan": "Smaller than:",
     "largerThan": "Larger than:",
@@ -476,7 +478,7 @@
     "showPreviewImagesDescription": "Display thumbnail previews for search results when available, and show larger icons for all results.",
     "useWildcardSearch": "Wildcard search",
     "useWildcardSearchDescription": "Supported wildcard options:\n\n• Match any sequence: *\n\n• Match one character: ?\n\n• Character class: [a-z], [0-9]\n\n• Negation: [^0-9]\n\n• Literal *, ?, or [ need to be wrapped in brackets, e.g. [*], [?], [[]",
-    "helpText1": "Search occurs on each character you type ({minSearchLength} character minimum).",
+    "helpText1": "Search updates as you type. Use one Han character or at least {minSearchLength} other characters.",
     "helpText2": "Substring match on file or folder names only (not full paths). case:exact for case-sensitive matching\n\n for OR between terms use pipe character; double quotes for one phrase.\n\nEnable wildcard search for more advanced options.",
     "openInAdvancedSearch": "Open in Advanced Search"
   },
@@ -553,6 +555,8 @@
     "passkeyDefaultName": "Passkey"
   },
   "settings": {
+    "systemInfo": "System information and license",
+    "softwareLicense": "Based on FileBrowser Quantum, licensed under the Apache License 2.0.",
     "systemAdmin": "System & Admin",
     "configViewer": "Config Viewer",
     "configViewerShowFull": "Show full config",
@@ -810,7 +814,7 @@
       "matchAllTermsDescription": "When enabled, all search terms must be found for each file",
       "scopeAria": "Limit search to a folder",
       "noTerms": "Enter at least one search term.",
-      "termTooShort": "Each search term must be at least {minSearchLength} characters",
+      "termTooShort": "Each term needs a Han character or {minSearchLength} other characters.",
       "caseExact": "Case-sensitive match",
       "resultsTitle": "Search results",
       "invalidSources": "Turn on at least one source.",

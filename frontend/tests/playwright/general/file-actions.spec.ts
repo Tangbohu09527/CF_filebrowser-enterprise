@@ -30,6 +30,26 @@ test("info from search", async({ page, checkForErrors }) => {
   checkForErrors();
 })
 
+test("short Chinese search keeps the authorized source and folder", async ({ page, checkForErrors }) => {
+  const file = "皇宗大米主图.txt";
+  const params = new URLSearchParams({ source: GENERAL_COPY_SOURCE, path: `/myfolder/${file}` });
+  expect((await page.request.post(`/api/resources?${params}`, { data: 'fixture' })).status()).toBe(200);
+  await page.goto("/files/playwright%20%2B%20files/myfolder/");
+  await expect(page.getByText(file, { exact: true })).toBeVisible();
+  await page.locator('#search-bar-input').click();
+  await expect(page.locator('#results .searchContext:not(select)')).toContainText('/myfolder/');
+  for (const term of ["米", "主图", "皇宗"]) {
+    const searched = page.waitForResponse(response => {
+      const u = new URL(response.url());
+      return u.pathname.endsWith('/tools/search') && u.searchParams.get('query') === term;
+    });
+    await page.locator('#search-input').fill(term);
+    expect((await searched).status()).toBe(200);
+    await expect(page.locator(`li[aria-label="${file}"]`)).toBeVisible();
+  }
+  checkForErrors();
+});
+
 test("open from search", async({ page, checkForErrors }) => {
   await page.goto("/files/");
   await expect(page).toHaveTitle("Graham's Filebrowser - Files - playwright-files");

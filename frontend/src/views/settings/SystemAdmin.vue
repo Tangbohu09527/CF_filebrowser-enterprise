@@ -7,6 +7,11 @@
       <ToggleSwitch class="item" v-model="localuser.disableUpdateNotifications" @change="updateSettings"
         :name="$t('profileSettings.disableUpdateNotifications')"
         :description="$t('profileSettings.disableUpdateNotificationsDescription')" />
+      <details class="build-details">
+        <summary>{{ $t('settings.systemInfo') }}</summary>
+        <p>{{ $t('settings.softwareLicense') }}</p>
+        <code>{{ buildInfo }}</code>
+      </details>
       <!-- Config Viewer Section -->
       <div class="config-viewer-section">
         <h3>{{ $t('settings.configViewer') }}</h3>
@@ -41,6 +46,7 @@
 
 <script>
 import { notify } from "@/notify";
+import { globalVars } from "@/utils/constants";
 import { state, mutations } from "@/store";
 import { usersApi } from "@/api";
 import * as settingsApi from "@/api/settings";
@@ -55,6 +61,7 @@ export default {
   },
   data() {
     return {
+      buildInfo: [globalVars.version, globalVars.commitSHA].filter(Boolean).join(" · "),
       localuser: { disableUpdateNotifications: false },
       configOptions: {
         showFull: false,
@@ -124,6 +131,7 @@ export default {
   padding-right: 1em;
 }
 
+.build-details { margin-block: 1em; overflow-wrap: anywhere; }
 .config-editor-container {
   /* Make the container resizable */
   resize: vertical;

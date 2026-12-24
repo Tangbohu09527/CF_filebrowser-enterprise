@@ -5,7 +5,7 @@
     :style="{ width: `${sidebarWidth}em`, left: active ? '0' : `-${sidebarWidth}em` }"
   >
     <div v-if="shouldShow" class="button release-banner">
-      <a :href="releaseUrl">{{ $t("sidebar.updateIsAvailable") }}</a>
+      <span>{{ $t("sidebar.updateIsAvailable") }}</span>
       <i @click="setSeenUpdate" aria-label="close-banner" class="material-symbols">close</i>
     </div>
     <SidebarSettings v-if="isSettings"></SidebarSettings>
@@ -97,9 +97,16 @@ export default {
     },
   },
   computed: {
-    externalLinks: () => globalVars.externalLinks,
+    externalLinks: () => (globalVars.externalLinks || []).filter(item => {
+      if (item.url === "help prompt") return true;
+      try {
+        const link = new URL(item.url, window.location.origin);
+        return !/(^|\.)github\.com$/i.test(link.hostname) && ["http:", "https:"].includes(link.protocol);
+      } catch {
+        return false;
+      }
+    }),
     name: () => globalVars.name,
-    releaseUrl: () => globalVars.updateAvailable,
     isDarkMode: () => getters.isDarkMode(),
     isSettings: () => getters.isSettings(),
     isMobile: () => getters.isMobile(),

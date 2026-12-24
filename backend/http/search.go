@@ -1,12 +1,15 @@
 package http
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gtsteffaniak/filebrowser/backend/common/utils"
 	"github.com/gtsteffaniak/filebrowser/backend/indexing"
@@ -112,6 +115,8 @@ type scopedSourcePath struct {
 // @Param termJoin query string false "Optional: 'and' to require all repeated 'terms' match; default is OR"
 // @Success 200 {array} indexing.SearchResult "List of search results with source field populated"
 // @Failure 400 {object} map[string]string "Bad Request"
+// @Header 200 {string} X-Search-Truncated "true when more authorized matches exist"
+// @Failure 503 {object} HttpResponse "Index temporarily unavailable"
 // @Router /api/tools/search [get]
 func searchHandler(w http.ResponseWriter, r *http.Request, d *requestContext) (int, error) {
 	if !d.user.Permissions.Browse {
@@ -128,52 +133,54 @@ func searchHandler(w http.ResponseWriter, r *http.Request, d *requestContext) (i
 		searchSize = 200
 	}
 
-	var response []*indexing.SearchResult
-	if len(searchOptions.sources) == 1 {
-		// Single source - use the existing Search method for backward compatibility
-		index := indexing.GetIndex(searchOptions.sources[0])
-		if index == nil {
-			return http.StatusBadRequest, fmt.Errorf("index not found for source %s", searchOptions.sources[0])
+	sources := make(map[string]*indexing.Index, len(searchOptions.sources))
+	for _, source := range searchOptions.sources {
+		idx := indexing.GetIndex(source)
+		if idx == nil || idx.Config.Disabled || idx.Config.ResolvedRules.IndexingDisabled {
+			return http.StatusServiceUnavailable, fmt.Errorf("search index unavailable")
 		}
-		combinedPath := searchOptions.combinedPath[searchOptions.sources[0]]
-		response = index.SearchParsed(searchOptions.parsed, combinedPath, searchOptions.sessionId, searchOptions.largest, searchSize, searchOptions.olderThanUnix, searchOptions.newerThanUnix, searchOptions.useWildcard)
-	} else {
-		// Multiple sources - use the new SearchMultiSources function
-		response = indexing.SearchMultiSourcesParsed(searchOptions.parsed, searchOptions.sources, searchOptions.combinedPath, searchOptions.sessionId, searchOptions.largest, searchSize, searchOptions.olderThanUnix, searchOptions.newerThanUnix, searchOptions.useWildcard)
+		sources[source] = idx
 	}
-
-	// Filter out items that are not permitted according to access rules and trim user scope from paths
-	filteredResponse := make([]*indexing.SearchResult, 0, len(response))
-	for _, result := range response {
-		index := indexing.GetIndex(result.Source)
-		combinedPath := searchOptions.combinedPath[result.Source]
-		indexPath := utils.JoinPathAsUnix(combinedPath, result.Path)
-		if store.Access != nil && !store.Access.Permitted(index.Path, indexPath, d.user.Username) {
-			continue // Silently skip this file/folder
-		}
-		// Remove the user scope from the path (modifying in place is safe - these are fresh allocations)
-		result.Path = strings.TrimPrefix(result.Path, combinedPath)
-		if result.Path == "" {
-			result.Path = "/"
-		}
-		filteredResponse = append(filteredResponse, result)
-		// This is to filter the ext-hidden files from search results, like the ones with the hidden property
-		if d.user.HideFileExt != "" {
-			filtered := filteredResponse[:0]
-			for _, res := range filteredResponse {
-				if res.Type == "directory" {
-					filtered = append(filtered, res)
-					continue
-				}
-				baseName := filepath.Base(res.Path)
-				if !utils.HideFileByExt(baseName, d.user.HideFileExt) {
-					filtered = append(filtered, res)
-				}
+	searchOptions.parsed.ModifiedOlderThan = searchOptions.olderThanUnix
+	searchOptions.parsed.ModifiedNewerThan = searchOptions.newerThanUnix
+	query := indexing.SearchQuery{
+		Options: searchOptions.parsed, Sources: searchOptions.sources, Scopes: searchOptions.combinedPath,
+		Session: searchOptions.sessionId, Largest: searchOptions.largest, Wildcard: searchOptions.useWildcard, Limit: searchSize + 1,
+		Visible: func(hit *indexing.SearchResult) bool {
+			// Index paths already include the scope. Filter before counting
+			// so hidden items neither fill the page nor leak into its limit.
+			idx := sources[hit.Source]
+			if idx == nil || (store.Access != nil && !store.Access.Permitted(idx.Path, hit.Path, d.user.Username)) {
+				return false
 			}
-			filteredResponse = filtered
+			return hit.Type == "directory" || d.user.HideFileExt == "" || !utils.HideFileByExt(filepath.Base(hit.Path), d.user.HideFileExt)
+		},
+	}
+	response, searchErr := query.Run()
+	if errors.Is(searchErr, indexing.ErrSearchSuperseded) {
+		return http.StatusConflict, searchErr
+	}
+	if searchErr != nil {
+		return http.StatusServiceUnavailable, fmt.Errorf("search index unavailable")
+	}
+	if len(response) > searchSize {
+		w.Header().Set("X-Search-Truncated", "true")
+		response = response[:searchSize]
+	}
+	for _, hit := range response {
+		hit.Path = strings.TrimPrefix(hit.Path, searchOptions.combinedPath[hit.Source])
+		if hit.Path == "" {
+			hit.Path = "/"
 		}
 	}
-	return renderJSON(w, r, filteredResponse)
+	return renderJSON(w, r, response)
+}
+
+// Keep the configured minimum for other scripts. Han characters are individually
+// meaningful, including names that occupy two UTF-16 code units in the browser.
+func searchableTerm(value string, minimum int) bool {
+	v := strings.TrimSpace(value)
+	return v != "" && (utf8.RuneCountInString(v) >= minimum || strings.ContainsFunc(v, func(r rune) bool { return unicode.Is(unicode.Han, r) }))
 }
 
 // parseRepeatedScopeParams interprets repeated "scope" query values.
@@ -264,16 +271,19 @@ func prepSearchOptions(r *http.Request, d *requestContext) (*searchOptions, erro
 	if !largest {
 		if len(normalizedTerms) > 0 {
 			for _, t := range normalizedTerms {
-				if len(t) < minLen {
+				if !searchableTerm(t, minLen) {
 					return nil, fmt.Errorf("each term is too short, minimum length is %d", minLen)
 				}
 			}
-		} else if len(strings.TrimSpace(query)) < minLen {
+		} else if !searchableTerm(query, minLen) {
 			return nil, fmt.Errorf("query is too short, minimum length is %d", minLen)
 		}
 	}
 
 	sessionId := r.Header.Get("SessionId")
+	if sessionId != "" {
+		sessionId = fmt.Sprintf("%d:%s", d.user.ID, sessionId)
+	}
 
 	var sources []string
 	combinedPathMap := make(map[string]string)
