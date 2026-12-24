@@ -76,10 +76,16 @@ func manageUploadSession(w http.ResponseWriter, r *http.Request, d *requestConte
 		return http.StatusForbidden, fmt.Errorf("user is not allowed to upload")
 	}
 	scope, err := user.GetScopeForSourceName(source)
-	if err != nil || !store.Access.Permitted(idx.Path, path, user.Username) {
+	if err != nil {
 		return http.StatusForbidden, fmt.Errorf("upload access denied")
 	}
-	targetPath, _, err := idx.GetRealPath(utils.JoinPathAsUnix(strings.TrimRight(scope, "/"), path))
+	// Evaluate the actual scoped target, as on POST. A pending upload can
+	// outlive an access rule, including between a lost response and a retry.
+	fullIndexPath := utils.JoinPathAsUnix(strings.TrimRight(scope, "/"), path)
+	if !store.Access.PermittedFresh(idx.Path, fullIndexPath, user.Username) {
+		return http.StatusForbidden, fmt.Errorf("upload access denied")
+	}
+	targetPath, _, err := idx.GetRealPath(fullIndexPath)
 	if err == errors.ErrAccessDenied {
 		return http.StatusForbidden, err
 	}

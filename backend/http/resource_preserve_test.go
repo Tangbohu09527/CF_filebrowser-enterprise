@@ -1,6 +1,7 @@
 package http
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -215,4 +216,53 @@ func TestPartialTransferReportsEachFailureByRequestIndex(t *testing.T) {
 		t.Fatal(code, body)
 	}
 	requireBytes(t, filepath.Join(root, "public", "b.txt"), "synthetic archive bytes")
+}
+
+func TestUploadStatusAndCancelRecheckTheSameScopedTargetAsPost(t *testing.T) {
+	root, user, _ := createTrashFixture(t)
+	previousKey := config.Auth.Key
+	t.Cleanup(func() { config.Auth.Key = previousKey })
+	config.Auth.Key = rand.Text()
+	user.Scopes[0].Scope = "/public"
+	const id = "75d61bbf-810e-44a9-bea7-1d02e5ca37ca"
+	const target = "?source=source1&path=/pending.txt"
+	call := func(action string) (int, string) {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/api/resources/upload-session"+target+"&action="+action, nil)
+		req.Header.Set("X-File-Total-Size", "8")
+		req.Header.Set("X-File-Upload-ID", id)
+		w := httptest.NewRecorder()
+		code, _ := resourceUploadSessionHandler(w, req, &requestContext{user: user})
+		if code == 0 {
+			code = w.Code
+		}
+		return code, w.Body.String()
+	}
+	req := httptest.NewRequest("POST", "/api/resources"+target, strings.NewReader("part"))
+	req.Header.Set("X-File-Chunk-Offset", "0")
+	req.Header.Set("X-File-Total-Size", "8")
+	req.Header.Set("X-File-Upload-ID", id)
+	if code, err := resourcePostHandler(httptest.NewRecorder(), req, &requestContext{user: user}); code != 200 || err != nil {
+		t.Fatal(code, err)
+	}
+	if err := store.Access.DenyUser(root, "/public/pending.txt", user.Username); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"status", "cancel"} {
+		if code, _ := call(action); code != http.StatusForbidden {
+			t.Errorf("revoked scoped target returned %d on %s", code, action)
+		}
+	}
+	if _, err := store.Access.RemoveDenyUser(root, "/public/pending.txt", user.Username); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Access.DenyUser(root, "/pending.txt", user.Username); err != nil {
+		t.Fatal(err)
+	}
+	if code, raw := call("status"); code != http.StatusOK || !strings.Contains(raw, `"offset":4`) {
+		t.Fatalf("unrelated root rule hid or cancelled a scoped upload: %d", code)
+	}
+	if code, raw := call("cancel"); code != http.StatusOK || !strings.Contains(raw, `"state":"cancelled"`) {
+		t.Fatalf("cannot cancel owned upload: %d", code)
+	}
 }

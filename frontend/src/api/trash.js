@@ -115,7 +115,7 @@ export function setTrashRetention(source, days, enabled) {
 }
 
 function folderKey(item) {
-  return `filebrowser-directory:${state.user?.id}:${item.source}:${item.path}`;
+  return `filebrowser-directory:${state.user?.id}:${item.source}:${item.path.replace(/\/+$/, '')}`;
 }
 
 export async function previewFolder(item) {
@@ -158,9 +158,14 @@ async function recycleFolder(item) {
   }
   if (receipt?.operation_id !== id || receipt.source !== item.source ||
       receipt.path !== item.path.replace(/\/+$/, '')) throw new Error(t('trash.folderReview', { id }));
-  localStorage.removeItem(key);
-  if (receipt.state === 'trashed') return id;
+  // Incomplete receipts are still the same intent, even after navigation.
+  // Keep the ID until we know that the operation finished.
+  if (receipt.state === 'trashed') {
+    localStorage.removeItem(key);
+    return id;
+  }
   if (receipt.state === 'partial') {
+    localStorage.removeItem(key);
     const reason = receipt.error_code === 'access_denied' ? t('trash.purgeForbidden') : t('trash.folderChanged');
     throw new Error(t('trash.folderPartial', { count: receipt.moved, left: receipt.files - receipt.moved, reason }));
   }

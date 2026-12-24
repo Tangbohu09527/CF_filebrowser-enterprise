@@ -179,6 +179,19 @@ describe('directory recycle and checked restore', () => {
     expect((await checkedRestore({ ...doc, original_only: true }, '/renamed')).state).toBe('failed');
     expect(fetchJSON).not.toHaveBeenCalled();
   });
+  it.each(['pending', 'unknown'])('retains a %s receipt across equivalent directory paths', async state => {
+    const receipt = { ...folder, operation_id: 'restore-demo', state, files: 2, moved: 0 };
+    fetchJSON.mockResolvedValueOnce(receipt);
+    const result = await trashFiles([{ ...folder, path: '/docs/', preview: { snapshot } }]);
+    expect(result.failed).toHaveLength(1);
+    expect(await previewFolder({ ...folder, path: '/docs/' })).toEqual({ checkOnly: true });
+    expect(await previewFolder(folder)).toEqual({ checkOnly: true });
+    fetchJSON.mockResolvedValueOnce({ ...receipt, state: 'trashed', moved: 2 });
+    expect((await trashFiles([folder])).succeeded).toHaveLength(1);
+    expect(fetchJSON.mock.calls.map(([, options]) => options?.method || 'GET')).toEqual(['POST', 'GET']);
+    expect(fetchJSON.mock.calls[1][0]).toContain('/trash/directories/restore-demo?source=docs');
+    expect(localStorage.length).toBe(0);
+  });
   it('keeps directory receipts separate and checks unknown results before any replay', async () => {
     fetchJSON.mockResolvedValueOnce({ files: 2, directories: 1, snapshot });
     const preview = await previewFolder(folder);
