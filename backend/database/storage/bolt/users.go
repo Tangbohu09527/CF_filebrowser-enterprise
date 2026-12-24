@@ -112,6 +112,21 @@ func (st usersBackend) Update(user *users.User, actorIsAdmin bool, fields ...str
 		return fmt.Errorf("no fields to update")
 	}
 
+	// Validate the final combination even for a partial administrator edit.
+	next := *existingUser
+	if slices.Contains(fields, "Scopes") {
+		next.Scopes = user.Scopes
+	}
+	if slices.Contains(fields, "StrictScopes") {
+		next.StrictScopes = user.StrictScopes
+	}
+	if slices.Contains(fields, "Permissions") {
+		next.Permissions = user.Permissions
+	}
+	if err := next.ValidateFileActions(); err != nil {
+		return err
+	}
+
 	// converting scopes to map of paths intead of names (names can change)
 	if slices.Contains(fields, "Scopes") {
 		adjustedScopes, err := user.GetBackendScopes()
@@ -172,6 +187,9 @@ func (st usersBackend) Update(user *users.User, actorIsAdmin bool, fields ...str
 }
 
 func (st usersBackend) Save(user *users.User, changePass, disableScopeChange bool) error {
+	if err := user.ValidateFileActions(); err != nil {
+		return err
+	}
 	if user.LoginMethod == "" {
 		user.LoginMethod = users.LoginMethodPassword
 	}

@@ -37,7 +37,8 @@
       <p>{{ $t('api.permissionNote') }}</p>
       <div class="settings-items">
         <ToggleSwitch v-for="permission in Object.keys(localPerms)" :key="permission" class="item"
-          v-model="localPerms[permission]" :name="permission" :disabled="!userPermissions[permission]" />
+          v-model="localPerms[permission]" :name="permissionName(permission)"
+          :disabled="!userPermissions[permission] || (permission === 'api' && (userPermissions.fileOrganize || userPermissions.shareDirect))" />
       </div>
     </div>
     </div>
@@ -94,6 +95,11 @@ export default {
       immediate: true,
       handler(newVal) {
         this.localPerms = { ...newVal };
+        if (newVal.fileOrganize || newVal.shareDirect) this.localPerms.api = false;
+        for (const action of ["fileOrganize", "shareDirect"]) {
+          if (newVal[action]) this.localPerms[action] = false;
+          else delete this.localPerms[action];
+        }
       }
     }
   },
@@ -104,6 +110,11 @@ export default {
     },
   },
   methods: {
+    permissionName(key) {
+      if (key === "fileOrganize") return this.$t("settings.permissions.fileOrganize");
+      if (key === "shareDirect") return this.$t("settings.permissions.shareDirect");
+      return key;
+    },
     async createAPIKey() {
       this.creating = true;
       try {

@@ -121,17 +121,20 @@ func StartHttp(ctx context.Context, storage *bolt.BoltStore, shutdownComplete ch
 	// ========================================
 	api.HandleFunc("GET /resources", withUser(resourceGetHandler))
 	api.HandleFunc("GET /resources/items", withUser(itemsGetHandler))
-	api.HandleFunc("DELETE /resources", withUser(resourceDeleteHandler))
-	api.HandleFunc("POST /resources", withUser(resourcePostHandler))
-	api.HandleFunc("PUT /resources", withUser(resourcePutHandler))
+	api.HandleFunc("DELETE /resources", withUser(auditRejected("file.delete", resourceDeleteHandler)))
+	api.HandleFunc("POST /resources", withUser(auditRejected("file.upload", resourcePostHandler)))
+	api.HandleFunc("PUT /resources", withUser(auditRejected("file.modify", resourcePutHandler)))
 	api.HandleFunc("PATCH /resources", withUser(resourcePatchHandler))
-	api.HandleFunc("DELETE /resources/bulk", withUser(resourceBulkDeleteHandler))
-	api.HandleFunc("POST /resources/archive", withUser(archiveCreateHandler))
-	api.HandleFunc("POST /resources/unarchive", withUser(unarchiveHandler))
+	api.HandleFunc("DELETE /resources/bulk", withUser(auditRejected("file.delete", resourceBulkDeleteHandler)))
+	api.HandleFunc("POST /resources/archive", withUser(auditRejected("archive.create", archiveCreateHandler)))
+	api.HandleFunc("POST /resources/unarchive", withUser(auditRejected("archive.extract", unarchiveHandler)))
 	api.HandleFunc("GET /resources/download", withUser(downloadHandler))
 	api.HandleFunc("GET /resources/preview", withTimeout(30*time.Second, withUserHelper(previewHandler)))
 	api.HandleFunc("POST /resources/pause", withUser(resourcePauseHandler))
+	api.HandleFunc("POST /resources/upload-session", withUser(resourceUploadSessionHandler))
 	registerTrashRoutes(api)
+	api.HandleFunc("GET /audit", withAdmin(auditQueryHandler))
+	api.HandleFunc("GET /changes", withUser(fileChangesHandler))
 	publicApi.HandleFunc("GET /resources", withHashFile(publicGetResourceHandler))
 	publicApi.HandleFunc("GET /resources/items", withHashFile(publicItemsGetHandler))
 	publicApi.HandleFunc("POST /resources", withHashFile(publicUploadHandler))
@@ -142,6 +145,7 @@ func StartHttp(ctx context.Context, storage *bolt.BoltStore, shutdownComplete ch
 	publicApi.HandleFunc("GET /resources/download", withHashFile(publicDownloadHandler))
 	publicApi.HandleFunc("GET /resources/preview", withTimeout(30*time.Second, withHashFileHelper(publicPreviewHandler)))
 	publicApi.HandleFunc("POST /resources/pause", withHashFile(publicPauseHandler))
+	publicApi.HandleFunc("POST /resources/upload-session", withHashFile(publicUploadSessionHandler))
 	// Legacy routes (backwards compatibility)
 	api.HandleFunc("GET /raw", withUser(downloadHandler))
 	publicApi.HandleFunc("GET /raw", withHashFile(publicDownloadHandler))
@@ -161,7 +165,7 @@ func StartHttp(ctx context.Context, storage *bolt.BoltStore, shutdownComplete ch
 	// Share Routes - /api/share/
 	// ========================================
 	api.HandleFunc("GET /share/list", withPermShare(shareListHandler))
-	api.HandleFunc("GET /share/direct", withPermShare(shareDirectDownloadHandler))
+	api.HandleFunc("GET /share/direct", withUser(shareDirectDownloadHandler))
 	api.HandleFunc("GET /share", withUser(shareGetHandler))
 	api.HandleFunc("POST /share", withPermShare(sharePostHandler))
 	api.HandleFunc("PATCH /share", withPermShare(sharePatchHandler))
@@ -364,12 +368,19 @@ func StartHttp(ctx context.Context, storage *bolt.BoltStore, shutdownComplete ch
 		}
 	}()
 
+	retentionDone := make(chan struct{})
+	go func() {
+		defer close(retentionDone)
+		runTrashRetention(ctx, config.Server.Sources)
+	}()
+
 	// Wait for context cancellation to shut down the server
 	<-ctx.Done()
 	logger.Info("Shutting down HTTP server...")
 
 	// Close all SSE sessions
 	events.Shutdown()
+	<-retentionDone
 
 	// Persist in-memory state before shutting down the HTTP server
 	if store != nil {

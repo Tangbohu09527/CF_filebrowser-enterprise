@@ -59,18 +59,24 @@ func createApiTokenHandler(w http.ResponseWriter, r *http.Request, d *requestCon
 	if !minimal {
 		permissionNames := parsePermissionNames(permissionsStr)
 		requested := users.Permissions{
-			Api:      permissionNames["api"],
-			Admin:    permissionNames["admin"],
-			Modify:   permissionNames["modify"],
-			Delete:   permissionNames["delete"],
-			Create:   permissionNames["create"],
-			Share:    permissionNames["share"],
-			Realtime: permissionNames["realtime"],
-			Browse:   permissionNames["browse"],
-			Preview:  permissionNames["preview"],
-			Download: permissionNames["download"],
+			FileOrganize: permissionNames["fileOrganize"],
+			ShareDirect:  permissionNames["shareDirect"],
+			Api:          permissionNames["api"],
+			Admin:        permissionNames["admin"],
+			Modify:       permissionNames["modify"],
+			Delete:       permissionNames["delete"],
+			Create:       permissionNames["create"],
+			Share:        permissionNames["share"],
+			Realtime:     permissionNames["realtime"],
+			Browse:       permissionNames["browse"],
+			Preview:      permissionNames["preview"],
+			Download:     permissionNames["download"],
 		}
 		permissions = users.IntersectPermissions(d.user.Permissions, requested)
+		if requested.HasFileActions() && (!d.user.RestrictedFileAccount() || !requested.RestrictedReader() ||
+			requested.Api || permissions != requested) {
+			return http.StatusBadRequest, fmt.Errorf("invalid restricted file token permissions")
+		}
 	}
 
 	// Convert the duration string to an int64

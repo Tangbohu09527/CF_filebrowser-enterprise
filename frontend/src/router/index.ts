@@ -37,6 +37,7 @@ const titles: Record<string, string> = {
 };
 
 const routes: RouteRecordRaw[] = [
+  { path: "/audit", component: Layout, meta: { requiresAuth: true }, children: [{ path: "", name: "FileAudit", component: () => import("@/views/FileAudit.vue") }] },
   { path: "/trash", component: Layout, meta: { requiresAuth: true }, children: [{ path: "", name: "Trash", component: Trash }] },
   {
     path: "/login",

@@ -29,9 +29,11 @@ type UserRequest struct {
 }
 
 type userPermissionPresence struct {
-	Browse   *bool `json:"browse"`
-	Preview  *bool `json:"preview"`
-	Download *bool `json:"download"`
+	FileOrganize *bool `json:"fileOrganize"`
+	ShareDirect  *bool `json:"shareDirect"`
+	Browse       *bool `json:"browse"`
+	Preview      *bool `json:"preview"`
+	Download     *bool `json:"download"`
 }
 
 func (request *UserRequest) UnmarshalJSON(data []byte) error {
@@ -62,6 +64,12 @@ func (request *UserRequest) UnmarshalJSON(data []byte) error {
 }
 
 func applyPermissionPresence(requested, fallback users.Permissions, presence userPermissionPresence) users.Permissions {
+	if presence.FileOrganize == nil {
+		requested.FileOrganize = fallback.FileOrganize
+	}
+	if presence.ShareDirect == nil {
+		requested.ShareDirect = fallback.ShareDirect
+	}
 	if presence.Browse == nil {
 		requested.Browse = fallback.Browse
 	} else {
@@ -147,6 +155,13 @@ func userGetHandler(w http.ResponseWriter, r *http.Request, d *requestContext) (
 		return http.StatusInternalServerError, err
 	}
 	prepForFrontend(u)
+	if givenUserIdString == "self" && r.URL.Query().Get("capabilities") == "true" {
+		w.Header().Set("Cache-Control", "no-store")
+		return renderJSON(w, r, struct {
+			*users.User
+			Capabilities fileCapabilities `json:"fileCapabilities"`
+		}{u, d.fileCapabilities(r)})
+	}
 	return renderJSON(w, r, u)
 }
 
@@ -380,6 +395,9 @@ func usersPostHandler(w http.ResponseWriter, r *http.Request, d *requestContext)
 		return status, err
 	}
 
+	if err = req.User.ValidateFileActions(); err != nil {
+		return http.StatusBadRequest, err
+	}
 	err = storage.CreateUser(req.User, req.User.Permissions)
 	if err != nil {
 		return http.StatusInternalServerError, err

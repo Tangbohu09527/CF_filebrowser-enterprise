@@ -509,18 +509,18 @@ func archiveCreateHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 		}
 	}
 
-	var createErr error
-	file, err := os.OpenFile(destFileReal, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, fileutils.EffectiveFilePerm())
-	if err != nil {
-		return http.StatusInternalServerError, err
-	}
-	defer file.Close()
-
-	if format == "zip" {
-		createErr = createZip(d, req.FromSource, file, itemPaths...)
-	} else {
-		createErr = createTarGzWithLevel(d, req.FromSource, file, compression, itemPaths...)
-	}
+	createErr := auditMutation(d, "archive.create", destSource, fullDestFile, "", "", "", func() error {
+		file, e := os.OpenFile(destFileReal, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, fileutils.EffectiveFilePerm())
+		if e != nil {
+			return e
+		}
+		if format == "zip" {
+			e = createZip(d, req.FromSource, file, itemPaths...)
+		} else {
+			e = createTarGzWithLevel(d, req.FromSource, file, compression, itemPaths...)
+		}
+		return errors.Join(e, file.Close())
+	})
 	if createErr != nil {
 		return http.StatusInternalServerError, createErr
 	}
@@ -528,6 +528,7 @@ func archiveCreateHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 	if req.DeleteAfter && d.user.Permissions.Delete {
 		type itemToDelete struct {
 			realPath string
+			logical  string
 			isDir    bool
 		}
 		var toDelete []itemToDelete
@@ -536,7 +537,7 @@ func archiveCreateHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 			if err != nil {
 				continue
 			}
-			toDelete = append(toDelete, itemToDelete{realPath: realPath, isDir: isDir})
+			toDelete = append(toDelete, itemToDelete{realPath: realPath, logical: full, isDir: isDir})
 		}
 		for i := 0; i < len(toDelete); i++ {
 			for j := i + 1; j < len(toDelete); j++ {
@@ -546,7 +547,7 @@ func archiveCreateHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 			}
 		}
 		for _, item := range toDelete {
-			if err := files.DeleteFiles(req.FromSource, item.realPath, item.isDir); err != nil {
+			if err := auditMutation(d, "file.delete", req.FromSource, item.logical, "", "", "", func() error { return files.DeleteFiles(req.FromSource, item.realPath, item.isDir) }); err != nil {
 				logger.Errorf("Failed to delete source after archive: %v", err)
 			}
 		}
@@ -671,9 +672,9 @@ func unarchiveHandler(w http.ResponseWriter, r *http.Request, d *requestContext)
 	lower := strings.ToLower(archiveReal)
 	var extractErr error
 	if strings.HasSuffix(lower, ".zip") {
-		extractErr = extractZip(archiveReal, destReal)
+		extractErr = auditMutation(d, "archive.extract", req.ToSource, fullDestPath, "", "", "", func() error { return extractZip(archiveReal, destReal) })
 	} else if strings.HasSuffix(lower, ".tar.gz") || (strings.HasSuffix(lower, ".tgz")) {
-		extractErr = extractTarGz(archiveReal, destReal)
+		extractErr = auditMutation(d, "archive.extract", req.ToSource, fullDestPath, "", "", "", func() error { return extractTarGz(archiveReal, destReal) })
 	} else {
 		return http.StatusBadRequest, fmt.Errorf("unsupported archive format (use .zip or .tar.gz)")
 	}
@@ -682,7 +683,7 @@ func unarchiveHandler(w http.ResponseWriter, r *http.Request, d *requestContext)
 	}
 
 	if req.DeleteAfter {
-		if err := os.Remove(archiveReal); err != nil {
+		if err := auditMutation(d, "file.delete", req.FromSource, fullArchivePath, "", "", "", func() error { return os.Remove(archiveReal) }); err != nil {
 			logger.Errorf("Failed to delete archive after extract: %v", err)
 		}
 	}

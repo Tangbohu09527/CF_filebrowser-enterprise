@@ -588,7 +588,7 @@ func publicPutHandler(w http.ResponseWriter, r *http.Request, d *requestContext)
 	}
 
 	resolvedPath := utils.JoinPathAsUnix(d.share.Path, cleanPath)
-	err = files.WriteFile(sourceName, resolvedPath, r.Body)
+	err = auditMutation(d, "file.modify", sourceName, resolvedPath, "", "", "", func() error { return files.WriteFile(sourceName, resolvedPath, r.Body) })
 	// hide the error
 	if err != nil {
 		logger.Errorf("public put handler: error updating resource with error %v", err)
@@ -610,7 +610,18 @@ func publicDeleteHandler(w http.ResponseWriter, r *http.Request, d *requestConte
 	if err != nil {
 		return http.StatusNotFound, fmt.Errorf("resource not available")
 	}
-	err = files.DeleteFiles(d.share.Source, fileInfo.RealPath, fileInfo.Type == "directory")
+	sourceName := d.share.GetSourceName()
+	idx := indexing.GetIndex(sourceName)
+	if idx == nil {
+		return http.StatusNotFound, fmt.Errorf("source not available")
+	}
+	logical, relErr := filepath.Rel(idx.Path, fileInfo.RealPath)
+	if relErr != nil {
+		return http.StatusInternalServerError, relErr
+	}
+	err = auditMutation(d, "file.delete", sourceName, filepath.ToSlash(logical), "", "", "", func() error {
+		return files.DeleteFiles(d.share.Source, fileInfo.RealPath, fileInfo.Type == "directory")
+	})
 	if err != nil {
 		logger.Errorf("public delete handler: error deleting resource with error %v", err)
 		return http.StatusInternalServerError, fmt.Errorf("an error occured while deleting the resource")
