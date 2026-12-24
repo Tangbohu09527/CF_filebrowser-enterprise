@@ -238,8 +238,10 @@ type MoveCopyRequest struct {
 
 // MoveCopyResponse represents the response from a move/copy operation
 type MoveCopyResponse struct {
-	Succeeded []MoveCopyItem `json:"succeeded"`
-	Failed    []MoveCopyItem `json:"failed"`
+	FailedIndexes    []int          `json:"failedIndexes,omitempty"`
+	UncertainIndexes []int          `json:"uncertainIndexes,omitempty"`
+	Succeeded        []MoveCopyItem `json:"succeeded"`
+	Failed           []MoveCopyItem `json:"failed"`
 }
 
 // resourceBulkDeleteHandler deletes multiple resources in a single request.
@@ -858,7 +860,14 @@ func resourcePostHandler(w http.ResponseWriter, r *http.Request, d *requestConte
 			}
 		}
 		err = auditMutation(d, uploadAction, source, fullIndexPath, "", "", "", func() error {
-			return files.MoveResource(false, source, source, tempFilePath, realPath, destination, store.Share, store.Access)
+			// The chunk temp is not a user file. It owns no shares or paths.
+			if commitErr := destination.Commit(tempFilePath, realPath); commitErr != nil {
+				return commitErr
+			}
+			if indexErr := files.RefreshIndex(source, fullIndexPath, false, false); indexErr != nil {
+				return safefile.ErrUncertain
+			}
+			return nil
 		})
 		if err != nil {
 			if stderrors.Is(err, safefile.ErrUncertain) || stderrors.Is(err, trash.ErrUncertain) {
@@ -1027,30 +1036,31 @@ func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 	// to a second item of the same batch mapped onto an earlier destination.
 	written := make(map[string]bool)
 	// Process each item
-	for _, item := range req.Items {
+	for i, item := range req.Items {
+		reject := func() {
+			if d.share != nil {
+				item = MoveCopyItem{Message: item.Message}
+			}
+			response.Failed = append(response.Failed, item)
+			response.FailedIndexes = append(response.FailedIndexes, i)
+		}
 
 		// Validate all fields are provided
 		if item.FromSource == "" || item.FromPath == "" || item.ToSource == "" || item.ToPath == "" {
 			item.Message = "fromSource, fromPath, toSource, and toPath are required"
-			if d.share != nil {
-				response.Failed = append(response.Failed, MoveCopyItem{
-					Message: item.Message,
-				})
-				continue
-			}
-			response.Failed = append(response.Failed, item)
+			reject()
 			continue
 		}
 		cleanFromPath, err := utils.SanitizeUserPath(item.FromPath)
 		if err != nil {
 			item.Message = fmt.Sprintf("invalid fromPath: %v", err)
-			response.Failed = append(response.Failed, item)
+			reject()
 			continue
 		}
 		cleanToPath, err := utils.SanitizeUserPath(item.ToPath)
 		if err != nil {
 			item.Message = fmt.Sprintf("invalid toPath: %v", err)
-			response.Failed = append(response.Failed, item)
+			reject()
 			continue
 		}
 		item.FromPath = filepath.ToSlash(cleanFromPath)
@@ -1064,13 +1074,13 @@ func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 			userscopeSrc, err = d.user.GetScopeForSourceName(item.FromSource)
 			if err != nil {
 				item.Message = "source not available"
-				response.Failed = append(response.Failed, item)
+				reject()
 				continue
 			}
 			userscopeDst, err = d.user.GetScopeForSourceName(item.ToSource)
 			if err != nil {
 				item.Message = "destination source not available"
-				response.Failed = append(response.Failed, item)
+				reject()
 				continue
 			}
 		}
@@ -1079,13 +1089,7 @@ func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 		srcIdx := indexing.GetIndex(item.FromSource)
 		if srcIdx == nil {
 			item.Message = "source not found"
-			if d.share != nil {
-				response.Failed = append(response.Failed, MoveCopyItem{
-					Message: item.Message,
-				})
-				continue
-			}
-			response.Failed = append(response.Failed, item)
+			reject()
 			continue
 		}
 
@@ -1093,19 +1097,13 @@ func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 		dstIdx := indexing.GetIndex(item.ToSource)
 		if dstIdx == nil {
 			item.Message = "destination source not found"
-			if d.share != nil {
-				response.Failed = append(response.Failed, MoveCopyItem{
-					Message: item.Message,
-				})
-				continue
-			}
-			response.Failed = append(response.Failed, item)
+			reject()
 			continue
 		}
 
 		if srcIdx.Config.Disabled || dstIdx.Config.Disabled || dstIdx.Config.ReadOnly || (srcIdx.Config.ReadOnly && req.Action != "copy") {
 			item.Message = "source is read-only or unavailable"
-			response.Failed = append(response.Failed, item)
+			reject()
 			continue
 		}
 
@@ -1114,31 +1112,19 @@ func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 		fullDstIndexPath := utils.JoinPathAsUnix(userscopeDst, item.ToPath)
 		if fullDstIndexPath == "/" || fullSrcIndexPath == "/" {
 			item.Message = "source or destination is the root or unautharized directory"
-			response.Failed = append(response.Failed, item)
+			reject()
 			continue
 		}
 
 		// Check access control for both source and destination paths
 		if !store.Access.Permitted(srcIdx.Path, fullSrcIndexPath, d.user.Username) {
 			item.Message = "access denied to source path"
-			if d.share != nil {
-				response.Failed = append(response.Failed, MoveCopyItem{
-					Message: item.Message,
-				})
-				continue
-			}
-			response.Failed = append(response.Failed, item)
+			reject()
 			continue
 		}
 		if !store.Access.Permitted(dstIdx.Path, fullDstIndexPath, d.user.Username) {
 			item.Message = "access denied to destination path"
-			if d.share != nil {
-				response.Failed = append(response.Failed, MoveCopyItem{
-					Message: item.Message,
-				})
-				continue
-			}
-			response.Failed = append(response.Failed, item)
+			reject()
 			continue
 		}
 
@@ -1149,13 +1135,7 @@ func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 		if err != nil {
 			logger.Errorf("could not resolve source path: %v, item.FromPath: %v", err, item.FromPath)
 			item.Message = "could not resolve source path"
-			if d.share != nil {
-				response.Failed = append(response.Failed, MoveCopyItem{
-					Message: item.Message,
-				})
-				continue
-			}
-			response.Failed = append(response.Failed, item)
+			reject()
 			continue
 		}
 
@@ -1165,13 +1145,7 @@ func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 		parentDir, _, err := dstIdx.GetRealPath(fullDstParentPath)
 		if err != nil {
 			item.Message = "destination directory does not exist"
-			if d.share != nil {
-				response.Failed = append(response.Failed, MoveCopyItem{
-					Message: item.Message,
-				})
-				continue
-			}
-			response.Failed = append(response.Failed, item)
+			reject()
 			continue
 		}
 		realDest := filepath.Join(parentDir, filepath.Base(item.ToPath))
@@ -1186,13 +1160,7 @@ func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 		if req.Action == "rename" || req.Action == "move" {
 			if err = validateMoveOperation(realSrc, realDest, isSrcDir); err != nil {
 				item.Message = "invalid move operation, circular reference"
-				if d.share != nil {
-					response.Failed = append(response.Failed, MoveCopyItem{
-						Message: item.Message,
-					})
-					continue
-				}
-				response.Failed = append(response.Failed, item)
+				reject()
 				continue
 			}
 		}
@@ -1249,9 +1217,10 @@ func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 			}
 			if code == http.StatusServiceUnavailable {
 				uncertain = true
+				response.UncertainIndexes = append(response.UncertainIndexes, i)
 			}
 			item.Message = reason.Error()
-			response.Failed = append(response.Failed, item)
+			reject()
 			continue
 		}
 		written[realDest] = true
@@ -1266,19 +1235,9 @@ func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 		})
 	}
 
-	// For shares, sanitize the response to only include messages (hide paths)
 	if d.share != nil {
-		sanitizedFailed := make([]MoveCopyItem, len(response.Failed))
-		for i, item := range response.Failed {
-			sanitizedFailed[i] = MoveCopyItem{
-				Message: item.Message,
-			}
-		}
-		response.Failed = sanitizedFailed
-
-		// Clear succeeded items details for shares (only keep count implicitly via array length)
-		sanitizedSucceeded := make([]MoveCopyItem, len(response.Succeeded))
-		response.Succeeded = sanitizedSucceeded
+		// Only return request positions, counts and messages to public callers.
+		response.Succeeded = make([]MoveCopyItem, len(response.Succeeded))
 	}
 
 	// Determine status code based on results

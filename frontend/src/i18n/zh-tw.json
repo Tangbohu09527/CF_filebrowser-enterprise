@@ -145,6 +145,9 @@
     "passkeyLogin": "使用通行密鑰"
   },
   "prompts": {
+    "replaceUploadFolder": "資料夾「{folder}」已存在。取代會合併至此資料夾，並將被取代的舊檔案移入回收站。也可以為本次上傳改名。",
+    "transferCheck": "操作結果未確認。請先重新整理並核對來源、目標和分享連結，勿重複提交。",
+    "transferConflict": "同名檔案、目錄或檔案版本衝突。請核對目標並改名重試。",
     "archiveKeepOriginals": "保留原件，不覆蓋同名檔案。確認結果後，可單獨將原件移入回收站。",
     "archiveConflict": "已有同名檔案，請更換名稱或選擇其他資料夾。",
     "archiveCheckResult": "未能確認操作結果。請檢查目標資料夾並保留原件，勿重複提交。",

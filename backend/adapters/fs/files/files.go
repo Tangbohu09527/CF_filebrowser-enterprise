@@ -782,18 +782,19 @@ func MoveResource(isSrcDir bool, sourceIndex, destIndex, realsrc, realdst string
 		}
 	}
 
-	// Use backend source paths to match how shares are stored
-	go s.UpdateShares(srcIdx.Path, srcIdx.MakeIndexPath(realsrc, isSrcDir), dstIdx.Path, dstIdx.MakeIndexPath(realdst, isSrcDir)) //nolint:errcheck
-
-	// Update access rules for the moved path
-	if a != nil {
-		// If moving within the same source, update the rules
-		if srcIdx.Path == dstIdx.Path {
-			go a.UpdateRules(srcIdx.Path, srcIdx.MakeIndexPath(realsrc, isSrcDir), dstIdx.MakeIndexPath(realdst, isSrcDir)) //nolint:errcheck
-		}
-		// Cross-source moves don't preserve access rules (they're source-specific)
+	// A caller can immediately move the parent again. Finish both mappings
+	// before returning, and surface a post-move failure as a reconciliation.
+	dstPath := dstIdx.MakeIndexPath(realdst, isSrcDir)
+	var linksErr, rulesErr error
+	if s != nil {
+		_, linksErr = s.UpdateShares(srcIdx.Path, srcIndexPath, dstIdx.Path, dstPath)
 	}
-
+	if a != nil && srcIdx.Path == dstIdx.Path {
+		_, rulesErr = a.UpdateRules(srcIdx.Path, srcIndexPath, dstPath)
+	}
+	if linksErr != nil || rulesErr != nil {
+		return stderrors.Join(safefile.ErrUncertain, linksErr, rulesErr)
+	}
 	return nil
 }
 

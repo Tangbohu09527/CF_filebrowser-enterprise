@@ -354,7 +354,12 @@ func (s *Storage) UpdateShares(oldSource, oldPath, newSource, newPath string) (i
 
 		candidate := l.Clone()
 		candidate.Source = newSource
-		candidate.Path = newPath
+		// Replace only the matching prefix, keeping each child path and
+		// whether it referred to a file or directory.
+		candidate.Path = newPath + strings.TrimPrefix(utils.AddTrailingSlashIfNotExists(l.Path), oldPath)
+		if !strings.HasSuffix(l.Path, "/") {
+			candidate.Path = strings.TrimSuffix(candidate.Path, "/")
+		}
 
 		if err := s.back.Save(candidate.persistenceSnapshot()); err != nil {
 			logger.Error("failed to save updated share", "hash", l.Hash, "error", err)

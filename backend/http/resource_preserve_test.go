@@ -198,3 +198,21 @@ func TestUncertainFileWriteVisibleToChangeReader(t *testing.T) {
 		t.Fatal(code, body)
 	}
 }
+
+func TestPartialTransferReportsEachFailureByRequestIndex(t *testing.T) {
+	root, user, _ := createTrashFixture(t)
+	user.Permissions.Modify = true
+	req := MoveCopyRequest{Action: "copy"}
+	for _, dst := range []string{"sample.txt", "a.txt", "a.txt", "b.txt"} {
+		req.Items = append(req.Items, MoveCopyItem{FromSource: "source1", ToSource: "source1", FromPath: "/public/sample.txt", ToPath: "/public/" + dst})
+	}
+	code, body := callTrash(t, user, resourcePatchHandler, "PATCH", "/api/resources", "", req)
+	var result struct {
+		FailedIndexes []int
+		Succeeded     []MoveCopyItem
+	}
+	if code != 207 || json.Unmarshal([]byte(body), &result) != nil || len(result.Succeeded) != 2 || len(result.FailedIndexes) != 2 || result.FailedIndexes[0] != 0 || result.FailedIndexes[1] != 2 {
+		t.Fatal(code, body)
+	}
+	requireBytes(t, filepath.Join(root, "public", "b.txt"), "synthetic archive bytes")
+}

@@ -182,6 +182,9 @@
     "passkeyLogin": "使用通行密钥"
   },
   "prompts": {
+    "replaceUploadFolder": "文件夹“{folder}”已存在。选择替换会合并到该文件夹，并将其中被替换的旧文件放入回收站。也可以为本次上传改名。",
+    "transferCheck": "操作结果未确认。请先刷新并核对源文件、目标文件和分享链接，不要重复提交。",
+    "transferConflict": "同名文件、目录或文件版本冲突。请核对目标并换名重试。",
     "archiveKeepOriginals": "保留原件，不覆盖同名文件。确认结果后，可单独将原件移入回收站。",
     "archiveConflict": "有同名文件，请更换名称或选择其他文件夹。",
     "archiveCheckResult": "未能确认操作结果。请检查目标目录，保留原件，不要重复提交。",

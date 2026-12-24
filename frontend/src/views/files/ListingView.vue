@@ -178,6 +178,7 @@
 <script>
 import downloadFiles from "@/utils/download";
 import { resourcesApi } from "@/api";
+import { notify } from "@/notify";
 import { router } from "@/router";
 import * as upload from "@/utils/upload";
 import throttle from "@/utils/throttle";
@@ -1041,7 +1042,8 @@ export default {
       // Construct destination path properly (without URL prefix)
       const destPath = state.req.path.endsWith('/') ? state.req.path : `${state.req.path}/`;
 
-      const items = this.clipboard.items.map((item) => ({
+      const original = this.clipboard;
+      const items = original.items.map((item) => ({
         from: item.from,
         fromSource: item.fromSource,
         to: destPath + item.name,
@@ -1058,7 +1060,7 @@ export default {
           operation: operation,
           items: items,
           onConfirm: () => {
-            return new Promise((resolve, reject) => {
+            return new Promise(resolve => {
 
               const action = async (overwrite, rename) => {
                 try {
@@ -1067,15 +1069,23 @@ export default {
                   } else {
                     await resourcesApi.moveCopy(items, operation, overwrite, rename);
                   }
-                  if (operation === "move") {
+                  if (operation === "move" && this.clipboard === original) {
                     this.clipboard = { items: [] };
                     this.internalClipboardTimestamp = 0;
                   }
                   mutations.setReload(true);
                   resolve();
                 } catch (error) {
-                  console.error("Error moving/copying items:", error);
-                  reject(error);
+                  // Do not leave successfully moved or uncertain items queued
+                  // for the next Ctrl+V, or clobber a newer clipboard selection.
+                  if (this.clipboard === original) {
+                    const pending = (error.retryIndexes || []).map(i => original.items[i]);
+                    this.clipboard = { ...original, items: pending };
+                    if (!pending.length) this.internalClipboardTimestamp = 0;
+                  }
+                  mutations.setReload(true);
+                  notify.showError(error.message || this.$t("prompts.operationFailed"));
+                  resolve();
                 }
               };
 

@@ -60,6 +60,7 @@ export default {
       required: true,
       default: () => ({ source: "", path: "", name: "" })
     },
+    renameUpload: { type: Function, default: null },
     parentItems: {  // Parent items for comparison of filenames in a preview
       type: Array,
       default: () => []
@@ -83,9 +84,6 @@ export default {
     };
   },
   computed: {
-    closeTopPrompt() {
-      return mutations.closeTopPrompt();
-    },
     validation() {
       return this.validateFileName(this.name);
     },
@@ -115,6 +113,7 @@ export default {
     });
   },
   methods: {
+    closeTopPrompt() { mutations.closeTopPrompt(); },
     onKeydown(event) {
       // Allow "esc" key to close prompt and block other shortcuts
       // e.g. in plyrViewer we have "P" and "L", without this we can't type those letters
@@ -149,12 +148,8 @@ export default {
 
       const isFolder = this.item.type === "directory";
 
-      // Check for forbidden characters in file names
-      if (!isFolder) {
-        const forbiddenChars = /[/\\]/;
-        if (forbiddenChars.test(value)) {
-          return { valid: false, reason: 'invalidChar' };
-        }
+      if (/[/\\]/.test(value) || (isFolder && [".", ".."].includes(value))) {
+        return { valid: false, reason: 'invalidChar' };
       }
 
       // Get the current item's name for comparison
@@ -193,7 +188,13 @@ export default {
       if (this.name.endsWith("/") || this.name.endsWith("\\")) {
         this.name = this.name.substring(0, this.name.length - 1);
       }
-      if (!this.validation.valid || !this.canRename) return;
+      if (this.renaming || !this.validation.valid || !this.canRename) return;
+      if (this.renameUpload) {
+        // Rename a pending local folder, not an existing server resource.
+        mutations.closeTopPrompt();
+        this.renameUpload(this.name);
+        return;
+      }
       // Remove trailing slashes from the source path before calculating parent directory
       let sourcePath = this.item.path;
       while (sourcePath.endsWith("/") || sourcePath.endsWith("\\")) {
@@ -241,18 +242,11 @@ export default {
           mutations.setReload(true);
         }
       } catch (error) {
-        console.error(error);
-        // Parse the error response structure (similar to Delete.vue)
-        let errorMessage = this.$t("prompts.renameFailed");
-        
-        if (error?.failed && error.failed.length > 0) {
-          // Get message from first failed item
-          errorMessage = error.failed[0].message || errorMessage;
-        } else if (error?.message) {
-          errorMessage = error.message;
+        if (!error.retryIndexes?.length) {
+          mutations.closeTopPrompt();
+          mutations.setReload(true);
         }
-        
-        notify.showError(errorMessage);
+        notify.showError(error.message || this.$t("prompts.renameFailed"));
       } finally {
         this.renaming = false;
       }

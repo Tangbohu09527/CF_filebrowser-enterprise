@@ -371,6 +371,9 @@
     "deleteFailed": "Failed to delete share"
   },
   "prompts": {
+    "replaceUploadFolder": "The folder “{folder}” exists. Replace merges into this folder and recycles replaced files. Rename keeps the upload separate.",
+    "transferCheck": "Result not confirmed. Refresh and check the source, destination and shares before retrying.",
+    "transferConflict": "A name or file version conflicts. Check the destination before retrying with a new name.",
     "archiveKeepOriginals": "Originals are kept. Existing files are never replaced. Check the result before recycling originals separately.",
     "archiveConflict": "A name is already in use. Choose another name or directory.",
     "archiveCheckResult": "Result not confirmed. Check the destination and keep the originals before retrying.",

@@ -1,6 +1,7 @@
 <template>
   <div class="card-content">
-    <p>{{ $t("prompts.replaceMessage") }}</p>
+    <p v-if="currentPrompt.props?.uploadFolder">{{ $t("prompts.replaceUploadFolder", { folder: currentPrompt.props.uploadFolder }) }}</p>
+    <p v-else>{{ $t("prompts.replaceMessage") }}</p>
   </div>
   <div class="card-actions">
     <button

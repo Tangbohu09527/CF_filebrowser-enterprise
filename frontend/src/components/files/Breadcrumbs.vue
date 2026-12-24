@@ -293,9 +293,10 @@ export default {
           });
           mutations.closeTopPrompt();
           mutations.setReload(true);
-        } catch (_e) {
+        } catch (error) {
           mutations.closeTopPrompt();
-          notify.showError(this.$t("prompts.moveFailed"));
+          mutations.setReload(true);
+          notify.showError(error.message || this.$t("prompts.moveFailed"));
         }
       };
 

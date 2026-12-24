@@ -341,3 +341,29 @@ func (b *shareConcurrencyBackend) GetPermanent(string, string, uint) (*Link, err
 }
 func (b *shareConcurrencyBackend) GetBySourcePath(string, string) ([]*Link, error) { return b.All() }
 func (b *shareConcurrencyBackend) Gets(string, string, uint) ([]*Link, error)      { return b.All() }
+
+func TestMoveDirectoryPreservesNestedLinkSuffix(t *testing.T) {
+	files := map[string]string{"one": "/old/images/a.png", "two": "/old/detail/", "other": "/old-copy/notes.txt", "original": "/history/old/images/a.png"}
+	backend := newShareConcurrencyBackend(t, testMovingShare())
+	for hash, name := range files {
+		entry := testMovingShare()
+		entry.Hash = hash
+		entry.Path = name
+		if err := backend.Save(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	storage := NewStorage(backend, nil)
+	count, err := storage.UpdateShares("source", "/old", "destination", "/moved")
+	if err != nil || count != 3 {
+		t.Fatal(count, err)
+	}
+	for hash, want := range map[string]string{"share": "/moved/", "one": "/moved/images/a.png", "two": "/moved/detail/", "other": files["other"], "original": files["original"]} {
+		for _, s := range []*Storage{storage, NewStorage(backend, nil)} {
+			got, e := s.GetByHash(hash)
+			if e != nil || got.Path != want {
+				t.Errorf("share %s should point to %s, error %v", hash, want, e)
+			}
+		}
+	}
+}
