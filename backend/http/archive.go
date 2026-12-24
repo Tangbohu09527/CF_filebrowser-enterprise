@@ -694,7 +694,7 @@ func unarchiveHandler(w http.ResponseWriter, r *http.Request, d *requestContext)
 		return http.StatusBadRequest, fmt.Errorf("unsupported archive format (use .zip or .tar.gz)")
 	}
 	extractErr := auditMutation(d, "archive.extract", req.ToSource, fullDestPath, "", "", "", func() error {
-		e := extractNew(archiveReal, destReal, extract, func(relative string) bool {
+		e := extractNew(idxTo.Path, archiveReal, destReal, extract, func(relative string) bool {
 			return !idxTo.Config.Disabled && !idxTo.Config.ReadOnly &&
 				store.Access.PermittedFresh(idxTo.Path, path.Join("/", filepath.ToSlash(fullDestPath), relative), d.user.Username)
 		})
@@ -1452,23 +1452,24 @@ func applyArchivedTimesAndPerm(path string, mode fs.FileMode, modTime time.Time)
 	}
 }
 
-// extractArchivedDir creates a directory from an archive entry and reapplies mode and mtime.
+// Only private staging uses these directories. Keep them writable and
+// traversable until publication and cleanup, even for read-only archives.
 func extractArchivedDir(destPath string, mode fs.FileMode, modTime time.Time) error {
 	perm := mode.Perm()
 	if perm == 0 {
 		perm = fileutils.EffectiveDirPerm()
 	}
-	if err := os.MkdirAll(destPath, perm); err != nil {
+	if err := os.MkdirAll(destPath, perm|0700); err != nil {
 		return fmt.Errorf("mkdir %q: %w", destPath, err)
 	}
-	return applyArchivedTimesAndPerm(destPath, mode, modTime)
+	return applyArchivedTimesAndPerm(destPath, mode|0700, modTime)
 }
 
 // extractArchivedRegularFile writes one regular file from src (closed by this function) and reapplies mode and mtime.
 func extractArchivedRegularFile(destPath string, mode fs.FileMode, modTime time.Time, src io.ReadCloser) error {
 	defer func() { _ = src.Close() }()
 	parent := filepath.Dir(destPath)
-	if err := os.MkdirAll(parent, fileutils.EffectiveDirPerm()); err != nil {
+	if err := os.MkdirAll(parent, 0700); err != nil {
 		return fmt.Errorf("mkdir %q: %w", parent, err)
 	}
 	perm := mode.Perm()

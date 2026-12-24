@@ -11,6 +11,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/gtsteffaniak/filebrowser/backend/common/safefile"
+	"github.com/gtsteffaniak/filebrowser/backend/common/utils"
 
 	"github.com/gtsteffaniak/filebrowser/backend/common/settings"
 	"github.com/gtsteffaniak/filebrowser/backend/indexing"
@@ -29,6 +33,7 @@ func TestArchiveKeepOriginals(t *testing.T) {
 		t.Error("archive must keep the source by default")
 	}
 	src, user, _ := createTrashFixture(t)
+	config.Auth.Key = t.Name()
 	user.Permissions.Download = true
 	root := filepath.Join(src, "public")
 	idx := indexing.GetIndex("source1")
@@ -118,6 +123,7 @@ func writeSyntheticArchive(t *testing.T, filename string, names ...string) {
 
 func TestArchiveConflictKeepsWholeDestination(t *testing.T) {
 	src, user, _ := createTrashFixture(t)
+	config.Auth.Key = t.Name()
 	root := filepath.Join(src, "public")
 	for _, ext := range []string{".zip", ".tar.gz"} {
 		t.Run(ext, func(t *testing.T) {
@@ -148,4 +154,146 @@ func TestArchiveInterruptedWriteDoesNotPublish(t *testing.T) {
 		t.Error("published invalid archive")
 	}
 	requireBytes(t, filepath.Join(root, "public", "sample.txt"), "synthetic archive bytes")
+}
+
+func TestExtractionRegistersBeforeWritingAndCleansUpOnError(t *testing.T) {
+	source, _, _ := createTrashFixture(t)
+	config.Auth.Key = t.Name()
+	dest := filepath.Join(source, "public")
+	stopped := errors.New("unpack interrupted")
+	err := extractNew(source, "", dest, func(_, stage string) error {
+		receipts, e := filepath.Glob(filepath.Join(source, utils.ExtractPrefix+"*.pending"))
+		if e != nil || len(receipts) != 1 {
+			t.Error("missing durable staging receipt before unpack")
+		}
+		dir := filepath.Join(stage, "package")
+		if e = extractArchivedDir(dir, os.ModeDir|0555, time.Time{}); e != nil {
+			return e
+		}
+		info, e := os.Stat(dir)
+		if e != nil || info.Mode().Perm()&0200 == 0 {
+			t.Error("private staging directory must remain writable")
+		}
+		if e = os.WriteFile(filepath.Join(dir, "data.txt"), []byte("partial"), 0600); e != nil {
+			return e
+		}
+		return stopped
+	}, func(string) bool { return true })
+	if !errors.Is(err, stopped) {
+		t.Fatalf("expected unpack failure, got %v", err)
+	}
+	for _, folder := range []string{source, dest} {
+		stale, e := filepath.Glob(filepath.Join(folder, utils.ExtractPrefix+"*"))
+		if e != nil || len(stale) != 0 {
+			t.Fatalf("staging leaked after an error: %v", stale)
+		}
+	}
+}
+
+func TestExtractionStartupCleansOnlyOwnedStages(t *testing.T) {
+	base, _, _ := createTrashFixture(t)
+	config.Auth.Key = t.Name()
+	source := config.Server.SourceMap[base]
+	dest := filepath.Join(base, "public", "out")
+	if err := os.MkdirAll(dest, 0700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage, err := beginExtraction(root, dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := filepath.Join(base, extractReceipt(root, stage))
+	if err = root.Close(); err != nil {
+		t.Fatal(err)
+	}
+	work := filepath.Join(base, filepath.FromSlash(stage))
+	partial := filepath.Join(work, "part")
+	keep := filepath.Join(dest, "retained.txt")
+	other := filepath.Join(dest, utils.ExtractPrefix+"unknown")
+	if err = os.Mkdir(other, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{partial, keep, filepath.Join(other, "part")} {
+		if err = os.WriteFile(f, []byte("test"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A lookalike directory, edited receipt, mismatched key and ordinary
+	// output must not be adopted. No new extraction is started here.
+	if err = os.WriteFile(receipt, []byte("public/out/"+filepath.Base(other)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cleanup := func() {
+		t.Helper()
+		if e := cleanupInterruptedExtractions(source); e != nil {
+			t.Fatal(e)
+		}
+	}
+	cleanup()
+	requireBytes(t, partial, "test")
+	requireBytes(t, filepath.Join(other, "part"), "test")
+	if err = os.WriteFile(receipt, []byte(stage), 0600); err != nil {
+		t.Fatal(err)
+	}
+	config.Auth.Key = t.Name() + "-other"
+	cleanup()
+	requireBytes(t, partial, "test")
+	config.Auth.Key = t.Name()
+	source.Config.ReadOnly = true
+	cleanup()
+	requireBytes(t, partial, "test")
+	source.Config.ReadOnly = false
+	source.Config.Disabled = true
+	cleanup()
+	requireBytes(t, partial, "test")
+	source.Config.Disabled = false
+	cleanup()
+	cleanup()
+	for _, name := range []string{receipt, work} {
+		if _, e := os.Lstat(name); !os.IsNotExist(e) {
+			t.Fatalf("owned temporary path remained %v", e)
+		}
+	}
+	requireBytes(t, keep, "test")
+	requireBytes(t, filepath.Join(other, "part"), "test")
+}
+
+func TestExtractionRejectsChangedStageAndRetriesFailedCleanup(t *testing.T) {
+	base, _, _ := createTrashFixture(t)
+	config.Auth.Key = t.Name()
+	dest := filepath.Join(base, "public")
+	var work string
+	err := extractNew(base, "", dest, func(_, stage string) error {
+		work = stage
+		if e := os.Remove(stage); e != nil {
+			return e
+		}
+		if e := os.WriteFile(stage, []byte("not a stage"), 0600); e != nil {
+			return e
+		}
+		return errors.New("interrupted")
+	}, func(string) bool { return true })
+	if !errors.Is(err, safefile.ErrUncertain) {
+		t.Fatal(err)
+	}
+	requireBytes(t, work, "not a stage")
+	src := config.Server.SourceMap[base]
+	if cleanupInterruptedExtractions(src) == nil {
+		t.Fatal("substituted path accepted")
+	}
+	requireBytes(t, work, "not a stage")
+	if err = os.Remove(work); err != nil {
+		t.Fatal(err)
+	}
+	if err = cleanupInterruptedExtractions(src); err != nil {
+		t.Fatal(err)
+	}
+	left, err := filepath.Glob(filepath.Join(base, utils.ExtractPrefix+"*.pending"))
+	if err != nil || len(left) != 0 {
+		t.Fatal("failed cleanup did not retire receipt after recovery")
+	}
 }

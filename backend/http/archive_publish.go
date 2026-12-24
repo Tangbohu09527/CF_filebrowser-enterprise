@@ -30,15 +30,25 @@ func archiveSourcePolicy(d *requestContext, idx *indexing.Index, deleteAfter boo
 // member, denied path or existing filename fails the preflight as a whole.
 // A concurrent change during publication can leave a subset of NEW entries.
 // Report that as uncertain so readers reconcile the directory before retrying.
-func extractNew(archive, dest string, unpack func(string, string) error, allowed func(string) bool) error {
+func extractNew(source, archive, dest string, unpack func(string, string) error, allowed func(string) bool) (result error) {
 	if err := utils.CheckUserStoragePath(dest); err != nil {
 		return err
 	}
-	stage, err := os.MkdirTemp(dest, utils.ExtractPrefix+"*")
+	storage, err := os.OpenRoot(source)
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(stage) //nolint:errcheck
+	defer storage.Close()
+	relStage, err := beginExtraction(storage, dest)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if e := clearExtraction(storage, relStage); e != nil {
+			result = errors.Join(result, safefile.ErrUncertain, e)
+		}
+	}()
+	stage := filepath.Join(source, filepath.FromSlash(relStage))
 	if err = unpack(archive, stage); err != nil {
 		return err
 	}

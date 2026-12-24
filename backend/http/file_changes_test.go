@@ -283,6 +283,7 @@ func TestOperationCorrelationDoesNotGrantAccessOrChangeResults(t *testing.T) {
 
 func TestChangeFeedArchiveWithoutExplicitSourceAndOtherUploadEntrypoints(t *testing.T) {
 	source, _, _ := createTrashFixture(t)
+	config.Auth.Key = t.Name()
 	if preview.GetService() == nil {
 		if err := preview.StartPreviewGenerator(1, t.TempDir()); err != nil {
 			t.Fatal(err)
