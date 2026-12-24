@@ -39,6 +39,7 @@ type Item struct {
 	OriginalPath       string     `json:"path"`
 	Name               string     `json:"name"`
 	Size               int64      `json:"size"`
+	Replacement        bool       `json:"replacement,omitempty"`
 	SHA256             string     `json:"sha256"`
 	ActorID            uint       `json:"actor_id"`
 	Actor              string     `json:"actor"`
@@ -312,7 +313,7 @@ func (s *Store) Get(id string) (*Item, error) {
 	oldInfo, oldErr := s.root.Lstat(oldPath)
 	newInfo, newErr := s.root.Lstat(newPath)
 	switch {
-	case os.IsNotExist(oldErr) && newErr == nil && s.matches(newPath, item):
+	case (os.IsNotExist(oldErr) || item.Replacement && item.State == "pending_trash") && newErr == nil && s.matches(newPath, item):
 		item.State, item.ErrorCode = completedState, ""
 	case oldErr == nil && os.IsNotExist(newErr) && s.matches(oldPath, item):
 		item.State, item.ErrorCode = unchangedState, "not_moved"
@@ -333,12 +334,34 @@ func (s *Store) Trash(item Item) (*Item, error) { return s.TrashExpected(item, "
 
 // TrashExpected binds the previewed file to the durable operation, including retries.
 func (s *Store) TrashExpected(item Item, expected string) (*Item, error) {
+	item.Replacement = false
+	return s.record(item, expected)
+}
+
+// PreserveReplacement saves a verified independent copy before a confirmed
+// replacement. Unlike Trash it never removes the live file or grants Delete.
+func (s *Store) PreserveReplacement(item Item, before os.FileInfo) error {
+	if before == nil || !safefile.SameSnapshot(s.root, item.OriginalPath, before) {
+		return safefile.ErrChanged
+	}
+	item.Replacement = true
+	saved, err := s.record(item, "")
+	if err != nil {
+		return err
+	}
+	if saved.State != "trashed" {
+		return ErrUncertain
+	}
+	return nil
+}
+
+func (s *Store) record(item Item, expected string) (*Item, error) {
 	if !ValidID(item.OperationID) || !validFile(item.OriginalPath) {
 		return nil, ErrInvalid
 	}
 	existing, err := s.Get(item.OperationID)
 	if err == nil {
-		if (expected != "" && expected != existing.SHA256) || existing.OriginalPath != item.OriginalPath || existing.ActorID != item.ActorID || existing.Actor != item.Actor || existing.Source != item.Source {
+		if item.Replacement || (expected != "" && expected != existing.SHA256) || existing.OriginalPath != item.OriginalPath || existing.ActorID != item.ActorID || existing.Actor != item.Actor || existing.Source != item.Source {
 			return nil, ErrConflict
 		}
 		return existing, nil
@@ -370,7 +393,12 @@ func (s *Store) TrashExpected(item Item, expected string) (*Item, error) {
 	if expected != "" && !safefile.SameSnapshot(s.root, item.OriginalPath, info) {
 		return s.requireReconciliation(&item, "source_changed")
 	}
-	if err = s.move(s.root, item.OriginalPath, contentPath(item.OperationID)); err != nil {
+	if item.Replacement {
+		err = s.copyReplacement(&item, info)
+	} else {
+		err = s.move(s.root, item.OriginalPath, contentPath(item.OperationID))
+	}
+	if err != nil {
 		// An interrupted portable unlink may already have linked the data. Leave
 		// intent pending for Get to distinguish it from a definite pre-move error.
 		if _, statErr := s.root.Lstat(contentPath(item.OperationID)); statErr == nil {
@@ -385,7 +413,7 @@ func (s *Store) TrashExpected(item Item, expected string) (*Item, error) {
 	if err = s.syncMove(item.OriginalPath, contentPath(item.OperationID)); err != nil {
 		return nil, ErrUncertain
 	}
-	if !safefile.SameSnapshot(s.root, contentPath(item.OperationID), info) {
+	if !item.Replacement && !safefile.SameSnapshot(s.root, contentPath(item.OperationID), info) {
 		return s.requireReconciliation(&item, "source_changed")
 	}
 	item.State = "trashed"
@@ -393,6 +421,20 @@ func (s *Store) TrashExpected(item Item, expected string) (*Item, error) {
 		return nil, ErrUncertain
 	}
 	return &item, nil
+}
+
+func (s *Store) copyReplacement(item *Item, info os.FileInfo) error {
+	src, err := s.root.Open(item.OriginalPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	return safefile.Publish(s.root, contentPath(item.OperationID), src, item.SHA256, info.Mode().Perm(), func() error {
+		if !safefile.SameSnapshot(s.root, item.OriginalPath, info) {
+			return safefile.ErrChanged
+		}
+		return nil
+	})
 }
 
 func (s *Store) syncMove(oldPath, newPath string) error {

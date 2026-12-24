@@ -10,11 +10,15 @@ import (
 // TrashDirectory is server-owned storage, never a user-visible Source entry.
 const TrashDirectory = ".filebrowser-trash"
 
+// Only the extractor writes in these temporary, same-volume directories.
+const ExtractPrefix = ".filebrowser-extract-"
+
 // IsReservedStoragePath also rejects Windows aliases and nested Source mappings.
 func IsReservedStoragePath(value string) bool {
 	for _, part := range strings.Split(strings.ReplaceAll(value, "\\", "/"), "/") {
 		part, _, _ = strings.Cut(part, ":")
-		if strings.EqualFold(strings.TrimRight(part, " ."), TrashDirectory) {
+		if strings.EqualFold(strings.TrimRight(part, " ."), TrashDirectory) ||
+			strings.HasPrefix(strings.ToLower(part), ExtractPrefix) {
 			return true
 		}
 	}

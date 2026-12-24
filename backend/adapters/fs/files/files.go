@@ -17,6 +17,7 @@ import (
 	"github.com/dhowden/tag"
 	"github.com/gtsteffaniak/filebrowser/backend/adapters/fs/fileutils"
 	"github.com/gtsteffaniak/filebrowser/backend/common/errors"
+	"github.com/gtsteffaniak/filebrowser/backend/common/safefile"
 	"github.com/gtsteffaniak/filebrowser/backend/common/settings"
 	"github.com/gtsteffaniak/filebrowser/backend/common/utils"
 	"github.com/gtsteffaniak/filebrowser/backend/database/access"
@@ -711,7 +712,7 @@ func validateMoveDestination(src, dst string, isSrcDir bool) error {
 	return nil
 }
 
-func MoveResource(isSrcDir bool, sourceIndex, destIndex, realsrc, realdst string, s *share.Storage, a *access.Storage) error {
+func MoveResource(isSrcDir bool, sourceIndex, destIndex, realsrc, realdst string, dst fileutils.Destination, s *share.Storage, a *access.Storage) error {
 	// Check if source and destination are the same file
 	if realsrc == realdst {
 		return fmt.Errorf("cannot move a file to itself: %s", realsrc)
@@ -737,7 +738,7 @@ func MoveResource(isSrcDir bool, sourceIndex, destIndex, realsrc, realdst string
 	srcParentPath := filepath.Dir(realsrc)
 
 	// Perform the physical move
-	err := fileutils.MoveFile(realsrc, realdst)
+	err := dst.Transfer(realsrc, realdst, true)
 	if err != nil {
 		return err
 	}
@@ -796,7 +797,7 @@ func MoveResource(isSrcDir bool, sourceIndex, destIndex, realsrc, realdst string
 	return nil
 }
 
-func CopyResource(isSrcDir bool, sourceIndex, destIndex, realsrc, realdst string) error {
+func CopyResource(isSrcDir bool, sourceIndex, destIndex, realsrc, realdst string, dst fileutils.Destination) error {
 	// Check if source and destination are the same file
 	if realsrc == realdst {
 		return fmt.Errorf("cannot copy a file to itself: %s", realsrc)
@@ -809,7 +810,7 @@ func CopyResource(isSrcDir bool, sourceIndex, destIndex, realsrc, realdst string
 	}
 
 	// Perform the physical copy
-	err := fileutils.CopyFile(realsrc, realdst)
+	err := dst.Transfer(realsrc, realdst, false)
 	if err != nil {
 		logger.Errorf("[COPY] Physical copy failed: %v", err)
 		return err
@@ -862,35 +863,25 @@ func WriteDirectory(opts utils.FileOptions) error {
 		return resolveErr
 	}
 
-	var stat os.FileInfo
-	var err error
-	// Check if the destination exists and is a file
-	if stat, err = os.Stat(realPath); err == nil && !stat.IsDir() {
-		// If it's a file and we're trying to create a directory, remove the file first
-		err = os.Remove(realPath)
-		if err != nil {
-			return fmt.Errorf("could not remove existing file to create directory: %v", err)
+	// Reusing a directory never changes its mode. A name occupied by a
+	// regular file must not turn into deletion, even with override=true.
+	if stat, err := os.Lstat(realPath); err == nil {
+		if !stat.IsDir() {
+			return os.ErrExist
 		}
-	}
-
-	// Ensure the parent directories exist
-	// Permissions are set by MkdirAll (subject to umask, which is usually acceptable)
-	err = os.MkdirAll(realPath, fileutils.PermDir)
-	if err != nil {
+		return nil
+	} else if !os.IsNotExist(err) {
 		return err
 	}
-
-	// Explicitly set directory permissions to bypass umask
-	err = os.Chmod(realPath, fileutils.PermDir)
+	err := os.MkdirAll(realPath, fileutils.EffectiveDirPerm())
 	if err != nil {
-		// Handle chmod error gracefully
-		logger.Debugf("Could not set file permissions for %s (this may be expected in restricted environments): %v", realPath, err)
+		return err
 	}
 
 	// Refresh the directory itself recursively
 	err = RefreshIndex(idx.Name, opts.Path, true, true)
 	if err != nil {
-		return err
+		return stderrors.Join(safefile.ErrUncertain, err)
 	}
 
 	// Refresh parent directory to update its size
@@ -904,7 +895,13 @@ func WriteDirectory(opts utils.FileOptions) error {
 	return nil
 }
 
-func WriteFile(source, path string, in io.Reader) (returnErr error) {
+func WriteFile(source, path string, in io.Reader) error {
+	return WriteFileTo(source, path, in, nil)
+}
+
+// WriteFileTo binds HTTP writes to the destination observed at authorization.
+// Other callers (including editor callbacks) use the snapshot at write start.
+func WriteFileTo(source, path string, in io.Reader, dst *fileutils.Destination) (returnErr error) {
 	idx := indexing.GetIndex(source)
 	if idx == nil {
 		return fmt.Errorf("could not get index: %v ", source)
@@ -931,6 +928,10 @@ func WriteFile(source, path string, in io.Reader) (returnErr error) {
 		applyDefaultFilePerm = true
 	} else if stat.IsDir() {
 		return fmt.Errorf("%w: %q", errors.ErrIsDirectory, path)
+	}
+
+	if dst == nil {
+		dst = &fileutils.Destination{Existing: stat}
 	}
 
 	// Create the temporary file beside the target so the final rename stays on the same filesystem.
@@ -983,7 +984,7 @@ func WriteFile(source, path string, in io.Reader) (returnErr error) {
 		return fmt.Errorf("close temporary file: %w", closeErr)
 	}
 
-	if renameErr := os.Rename(tempPath, realPath); renameErr != nil {
+	if renameErr := dst.Commit(tempPath, realPath); renameErr != nil {
 		return fmt.Errorf("replace file: %w", renameErr)
 	}
 	committed = true
@@ -991,7 +992,7 @@ func WriteFile(source, path string, in io.Reader) (returnErr error) {
 	// Refresh the file itself
 	err = RefreshIndex(source, path, false, false)
 	if err != nil {
-		return err
+		return stderrors.Join(safefile.ErrUncertain, err)
 	}
 
 	// Refresh parent directory to update its size

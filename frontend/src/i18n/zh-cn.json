@@ -182,6 +182,9 @@
     "passkeyLogin": "使用通行密钥"
   },
   "prompts": {
+    "archiveKeepOriginals": "保留原件，不覆盖同名文件。确认结果后，可单独将原件移入回收站。",
+    "archiveConflict": "有同名文件，请更换名称或选择其他文件夹。",
+    "archiveCheckResult": "未能确认操作结果。请检查目标目录，保留原件，不要重复提交。",
     "cancelling": "正在取消上传…",
     "cancelPending": "取消待确认，恢复连接后重试。",
     "retryUploadCancel": "重试取消",
@@ -530,8 +533,6 @@
     "hideFileExtDescription": "空格分隔的文件扩展名列表。在此字段中输入的扩展名将从所有用户界面中隐藏（视觉上，如列表或文件树）——它们仍然可访问。",
     "preferEditorForMarkdown": "优先使用编辑器打开 Markdown 文件",
     "preferEditorForMarkdownDescription": "启用后，Markdown 文件将首先在编辑器中打开，而不是 Markdown 查看器。",
-    "deleteAfterArchive": "创建/提取存档后删除源文件",
-    "deleteAfterArchiveDescription": "启用后，将在成功创建/提取存档后删除源文件",
     "hideFilesInTree": "在树形导航中隐藏文件",
     "hideFilesInTreeDescription": "启用后，侧边栏树形导航中仅显示文件夹",
     "setDateFormat": "设置准确的日期格式",

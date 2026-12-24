@@ -371,6 +371,9 @@
     "deleteFailed": "Failed to delete share"
   },
   "prompts": {
+    "archiveKeepOriginals": "Originals are kept. Existing files are never replaced. Check the result before recycling originals separately.",
+    "archiveConflict": "A name is already in use. Choose another name or directory.",
+    "archiveCheckResult": "Result not confirmed. Check the destination and keep the originals before retrying.",
     "cancelling": "Cancelling upload…",
     "cancelPending": "Cancellation pending. Retry when connected.",
     "retryUploadCancel": "Retry cancellation",
@@ -479,8 +482,6 @@
     "hideFileExtDescription": "A space-separated list of file extensions. Extensions in this field will be hidden from all the UI (visually, like the listing or FileTree) -- The files still accessible.",
     "preferEditorForMarkdown": "Prefer editor first for Markdown files",
     "preferEditorForMarkdownDescription": "When enabled, open markdown files in the editor first instead of the Markdown Viewer.",
-    "deleteAfterArchive": "Delete source files after creation/extraction of archives",
-    "deleteAfterArchiveDescription": "When enabled, will delete the source files after successful creation/extraction of archives",
     "hideFilesInTree": "Hide files in tree navigation",
     "hideFilesInTreeDescription": "When enabled, only folders are shown in the sidebar Tree Navigation.",
     "previewFolderDescription": "Show thumbnail previews for folders with first child item as cover -- or multiple items if motion preview is enabled.",

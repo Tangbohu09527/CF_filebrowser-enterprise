@@ -1,3 +1,4 @@
+import i18n from '@/i18n'
 import { notify } from '@/notify'
 import { mutations, state } from '@/store'
 import { globalVars } from '@/utils/constants'
@@ -854,7 +855,7 @@ export function getPreviewURL(source, path, modified) {
 
 // POST /api/resources/archive - Create an archive
 export async function createArchive(opts) {
-  const { fromSource, toSource, paths, destination, format, compression, deleteAfter } = opts;
+  const { fromSource, toSource, paths, destination, format, compression } = opts;
   if (!fromSource || !paths?.length || !destination) {
     throw new Error("fromSource, paths, and destination are required");
   }
@@ -865,7 +866,6 @@ export async function createArchive(opts) {
     ...(toSource && toSource !== fromSource && { toSource }),
     ...(format && { format }),
     ...(compression !== undefined && compression !== null && { compression }),
-    ...(deleteAfter && { deleteAfter: true }),
   };
   try {
     const apiPath = getApiPath("resources/archive");
@@ -876,14 +876,16 @@ export async function createArchive(opts) {
     });
     return response.json();
   } catch (err) {
-    notify.showError(err.message || "Error creating archive");
+    notify.showError(err.status === 409 ? i18n.global.t('prompts.archiveConflict')
+      : !err.status || err.status >= 500 ? i18n.global.t('prompts.archiveCheckResult')
+      : err.message || "Error creating archive");
     throw err;
   }
 }
 
 // POST /api/resources/unarchive - Extract an archive
 export async function unarchive(opts) {
-  const { fromSource, toSource, path, destination, deleteAfter } = opts;
+  const { fromSource, toSource, path, destination } = opts;
   if (!fromSource || !path || !destination) {
     throw new Error("fromSource, path, and destination are required");
   }
@@ -892,7 +894,6 @@ export async function unarchive(opts) {
     ...(toSource && toSource !== fromSource && { toSource }),
     path,
     destination,
-    ...(deleteAfter && { deleteAfter: true }),
   };
   try {
     const apiPath = getApiPath("resources/unarchive");
@@ -903,7 +904,9 @@ export async function unarchive(opts) {
     });
     return response.json();
   } catch (err) {
-    notify.showError(err.message || "Error extracting archive");
+    notify.showError(err.status === 409 ? i18n.global.t('prompts.archiveConflict')
+      : !err.status || err.status >= 500 ? i18n.global.t('prompts.archiveCheckResult')
+      : err.message || "Error extracting archive");
     throw err;
   }
 }

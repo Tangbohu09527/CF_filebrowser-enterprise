@@ -504,7 +504,7 @@ export const getters = {
       disableQuickToggles: false,
       disableSearchOptions: false,
       deleteWithoutConfirming: false,
-      deleteAfterArchive: true,
+      deleteAfterArchive: false,
       stickySidebar: true,
       hideFilesInTree: false,
       darkMode: true,

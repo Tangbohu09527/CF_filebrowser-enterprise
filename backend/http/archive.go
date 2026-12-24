@@ -20,8 +20,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gtsteffaniak/filebrowser/backend/adapters/fs/files"
 	"github.com/gtsteffaniak/filebrowser/backend/adapters/fs/fileutils"
+	"github.com/gtsteffaniak/filebrowser/backend/common/safefile"
 	"github.com/gtsteffaniak/filebrowser/backend/common/settings"
 	"github.com/gtsteffaniak/filebrowser/backend/common/utils"
 	"github.com/gtsteffaniak/filebrowser/backend/indexing"
@@ -67,11 +67,12 @@ type archiveSpoolLifecycle struct {
 }
 
 type archiveMemberTracker struct {
-	paths []string
+	strict bool
+	paths  []string
 }
 
 func (t *archiveMemberTracker) add(path string) {
-	if t != nil {
+	if t != nil && !t.strict {
 		t.paths = append(t.paths, path)
 	}
 }
@@ -362,16 +363,16 @@ func serveArchiveWithServeContent(w http.ResponseWriter, r *http.Request, d *req
 // POST /resources/archive — server-side only; does not return archive data.
 //
 // @Summary Create an archive on the server
-// @Description Creates a zip or tar.gz archive on the server from the given paths (files and/or directories). Server-side only; no archive bytes are returned. All items must be from the same source. Folders are walked recursively; access-denied paths are silently skipped. Requires create permission. Archive size is checked against server.maxArchiveSizeGB limit if configured.
+// @Description Creates a zip or tar.gz archive on the server from the given paths (files and/or directories). Server-side only; no archive bytes are returned. All items must be from the same source. A denied member cancels the write. Existing files cannot be replaced. Requires create permission. Archive size is checked against server.maxArchiveSizeGB limit if configured.
 // @Description
 // @Description **Request body parameters:**
 // @Description - **fromSource** (string, required): Source name where the paths to archive live. Example: `"default"`
 // @Description - **toSource** (string, optional): Source name where the archive file will be written. Defaults to fromSource if omitted. Example: `"backups"`
-// @Description - **paths** (array of strings, required): Paths of files or directories to add to the archive (relative to fromSource). Directories are walked; access-denied entries are skipped. Example: `["/docs/file.txt", "/photos"]`
+// @Description - **paths** (array of strings, required): Paths of files or directories to add to the archive (relative to fromSource). Directories are walked recursively. Example: `["/docs/file.txt", "/photos"]`
 // @Description - **destination** (string, required): Full path where the archive file will be created (on toSource). Must end with .zip or .tar.gz (or format is inferred). Example: `"/backups/my-archive.zip"`
 // @Description - **format** (string, optional): Archive format. One of: `"zip"`, `"tar.gz"`. Default inferred from destination extension. Example: `"zip"`
 // @Description - **compression** (integer, optional): Gzip compression level for tar.gz only (0–9). 0 = default. Ignored for zip. Example: `6`
-// @Description - **deleteAfter** (boolean, optional): If true, delete source files/directories after successful creation. Requires delete permission. Example: `true`
+// @Description - **deleteAfter** (boolean, optional): Must be false. Recycle originals separately after verifying the output.
 // @Tags Resources
 // @Accept json
 // @Produce json
@@ -380,6 +381,8 @@ func serveArchiveWithServeContent(w http.ResponseWriter, r *http.Request, d *req
 // @Failure 400 {object} map[string]string "Invalid request (e.g. missing required field, invalid path)"
 // @Failure 403 {object} map[string]string "Forbidden (create permission or access denied)"
 // @Failure 404 {object} map[string]string "Source not found"
+// @Failure 409 {object} map[string]string "Target name already in use"
+// @Failure 503 {object} map[string]string "Check the destination before any further action"
 // @Failure 413 {object} map[string]string "Request Entity Too Large (archive size exceeds maxArchiveSizeGB limit)"
 // @Failure 500 {object} map[string]string "Internal server error"
 // @Router /api/resources/archive [post]
@@ -427,6 +430,9 @@ func archiveCreateHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 	if idx == nil {
 		return http.StatusNotFound, fmt.Errorf("source %s not found", req.FromSource)
 	}
+	if code, policyErr := archiveSourcePolicy(d, idx, req.DeleteAfter); policyErr != nil {
+		return code, policyErr
+	}
 	userScope, err := d.user.GetScopeForSourceName(req.FromSource)
 	if err != nil {
 		return http.StatusForbidden, err
@@ -436,6 +442,9 @@ func archiveCreateHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 	idxTo := indexing.GetIndex(destSource)
 	if idxTo == nil {
 		return http.StatusNotFound, fmt.Errorf("source %s not found", destSource)
+	}
+	if idxTo.Config.Disabled || idxTo.Config.ReadOnly {
+		return http.StatusForbidden, os.ErrPermission
 	}
 	userScopeTo, err := d.user.GetScopeForSourceName(destSource)
 	if err != nil {
@@ -453,15 +462,17 @@ func archiveCreateHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 	if err != nil {
 		return http.StatusBadRequest, fmt.Errorf("destination parent path invalid: %v", err)
 	}
-	if err = os.MkdirAll(parentReal, fileutils.EffectiveDirPerm()); err != nil {
-		return http.StatusInternalServerError, fmt.Errorf("cannot create destination parent directory: %v", err)
+	if err = utils.CheckUserStoragePath(parentReal); err != nil {
+		return http.StatusForbidden, os.ErrPermission
 	}
 	destRel := strings.TrimLeft(filepath.ToSlash(req.Destination), "/")
 	fileName := path.Base(destRel)
 	if fileName == "." || fileName == "/" {
 		return http.StatusBadRequest, fmt.Errorf("invalid destination file name")
 	}
-	destFileReal := filepath.Join(parentReal, fileName)
+	if utils.IsReservedStoragePath(fullDestFile) {
+		return http.StatusForbidden, os.ErrPermission
+	}
 
 	format := strings.ToLower(strings.TrimSpace(req.Format))
 	if format == "" {
@@ -485,10 +496,26 @@ func archiveCreateHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 
 	// Build full paths for items (same source)
 	itemPaths := make([]string, 0, len(req.Paths))
+	basenames := make(map[string]bool)
 	for _, it := range req.Paths {
 		full := utils.JoinPathAsUnix(userScope, it)
 		if store.Access != nil && !store.Access.Permitted(idx.Path, full, d.user.Username) {
-			continue // silently skip
+			return http.StatusForbidden, os.ErrPermission
+		}
+		member, dir, lookupErr := idx.GetRealPath(full)
+		if lookupErr != nil {
+			return fileActionStatus(lookupErr)
+		}
+		base := filepath.Base(member)
+		if basenames[base] {
+			return http.StatusConflict, os.ErrExist
+		}
+		basenames[base] = true
+		if dir {
+			// The staging file must never become one of its own archive members.
+			if rel, relErr := filepath.Rel(member, parentReal); relErr == nil && filepath.IsLocal(rel) {
+				return http.StatusBadRequest, fmt.Errorf("choose an output directory outside the source folder")
+			}
 		}
 		itemPaths = append(itemPaths, full)
 	}
@@ -510,47 +537,29 @@ func archiveCreateHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 	}
 
 	createErr := auditMutation(d, "archive.create", destSource, fullDestFile, "", "", "", func() error {
-		file, e := os.OpenFile(destFileReal, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, fileutils.EffectiveFilePerm())
+		root, e := os.OpenRoot(parentReal)
 		if e != nil {
 			return e
 		}
-		if format == "zip" {
-			e = createZip(d, req.FromSource, file, itemPaths...)
-		} else {
-			e = createTarGzWithLevel(d, req.FromSource, file, compression, itemPaths...)
+		defer root.Close()
+		e = safefile.Create(root, fileName, fileutils.EffectiveFilePerm(), func(out io.Writer) error {
+			if format == "zip" {
+				return createZipTracked(d, req.FromSource, out, &archiveMemberTracker{strict: true}, itemPaths...)
+			}
+			return createTarGzWithLevel(d, req.FromSource, out, compression, itemPaths...)
+		}, func() error {
+			if idxTo.Config.Disabled || idxTo.Config.ReadOnly || !store.Access.PermittedFresh(idxTo.Path, fullDestFile, d.user.Username) {
+				return os.ErrPermission
+			}
+			return nil
+		})
+		if e == nil && idxTo.RefreshDirectory(fullDestParent, false) != nil {
+			return safefile.ErrUncertain
 		}
-		return errors.Join(e, file.Close())
+		return e
 	})
 	if createErr != nil {
-		return http.StatusInternalServerError, createErr
-	}
-
-	if req.DeleteAfter && d.user.Permissions.Delete {
-		type itemToDelete struct {
-			realPath string
-			logical  string
-			isDir    bool
-		}
-		var toDelete []itemToDelete
-		for _, full := range itemPaths {
-			realPath, isDir, err := idx.GetRealPath(full)
-			if err != nil {
-				continue
-			}
-			toDelete = append(toDelete, itemToDelete{realPath: realPath, logical: full, isDir: isDir})
-		}
-		for i := 0; i < len(toDelete); i++ {
-			for j := i + 1; j < len(toDelete); j++ {
-				if len(toDelete[j].realPath) > len(toDelete[i].realPath) {
-					toDelete[i], toDelete[j] = toDelete[j], toDelete[i]
-				}
-			}
-		}
-		for _, item := range toDelete {
-			if err := auditMutation(d, "file.delete", req.FromSource, item.logical, "", "", "", func() error { return files.DeleteFiles(req.FromSource, item.realPath, item.isDir) }); err != nil {
-				logger.Errorf("Failed to delete source after archive: %v", err)
-			}
-		}
+		return fileActionStatus(createErr)
 	}
 
 	return renderJSON(w, r, map[string]string{"path": req.Destination}, http.StatusOK)
@@ -566,7 +575,7 @@ func archiveCreateHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 // @Description - **toSource** (string, optional): Source name where contents will be extracted. Defaults to fromSource if omitted. Example: `"restored"`
 // @Description - **path** (string, required): Path to the archive file (on fromSource). Must be .zip, .tar.gz, or .tgz. Example: `"/downloads/data.zip"`
 // @Description - **destination** (string, required): Directory path (on toSource) to extract into. Example: `"/projects/imported"`
-// @Description - **deleteAfter** (boolean, optional): If true, delete the archive file after successful extraction. Default: false. Example: `true`
+// @Description - **deleteAfter** (boolean, optional): Must be false. Recycle originals separately after verifying the output.
 // @Tags Resources
 // @Accept json
 // @Produce json
@@ -575,6 +584,8 @@ func archiveCreateHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 // @Failure 400 {object} map[string]string "Invalid request (e.g. missing required field, unsupported format)"
 // @Failure 403 {object} map[string]string "Forbidden (create permission or access denied)"
 // @Failure 404 {object} map[string]string "Source or archive file not found"
+// @Failure 409 {object} map[string]string "Target name already in use"
+// @Failure 503 {object} map[string]string "Check the destination before any further action"
 // @Failure 413 {object} map[string]string "Request Entity Too Large (archive size exceeds maxArchiveSizeGB limit)"
 // @Failure 500 {object} map[string]string "Internal server error"
 // @Router /api/resources/unarchive [post]
@@ -612,6 +623,9 @@ func unarchiveHandler(w http.ResponseWriter, r *http.Request, d *requestContext)
 	if idxFrom == nil {
 		return http.StatusNotFound, fmt.Errorf("source %s not found", req.FromSource)
 	}
+	if code, policyErr := archiveSourcePolicy(d, idxFrom, req.DeleteAfter); policyErr != nil {
+		return code, policyErr
+	}
 	userScopeFrom, err := d.user.GetScopeForSourceName(req.FromSource)
 	if err != nil {
 		return http.StatusForbidden, err
@@ -629,6 +643,9 @@ func unarchiveHandler(w http.ResponseWriter, r *http.Request, d *requestContext)
 	idxTo := indexing.GetIndex(req.ToSource)
 	if idxTo == nil {
 		return http.StatusNotFound, fmt.Errorf("source %s not found", req.ToSource)
+	}
+	if idxTo.Config.Disabled || idxTo.Config.ReadOnly {
+		return http.StatusForbidden, os.ErrPermission
 	}
 	userScopeTo, err := d.user.GetScopeForSourceName(req.ToSource)
 	if err != nil {
@@ -670,22 +687,24 @@ func unarchiveHandler(w http.ResponseWriter, r *http.Request, d *requestContext)
 	}
 
 	lower := strings.ToLower(archiveReal)
-	var extractErr error
-	if strings.HasSuffix(lower, ".zip") {
-		extractErr = auditMutation(d, "archive.extract", req.ToSource, fullDestPath, "", "", "", func() error { return extractZip(archiveReal, destReal) })
-	} else if strings.HasSuffix(lower, ".tar.gz") || (strings.HasSuffix(lower, ".tgz")) {
-		extractErr = auditMutation(d, "archive.extract", req.ToSource, fullDestPath, "", "", "", func() error { return extractTarGz(archiveReal, destReal) })
-	} else {
+	extract := extractZip
+	if strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz") {
+		extract = extractTarGz
+	} else if !strings.HasSuffix(lower, ".zip") {
 		return http.StatusBadRequest, fmt.Errorf("unsupported archive format (use .zip or .tar.gz)")
 	}
-	if extractErr != nil {
-		return http.StatusInternalServerError, extractErr
-	}
-
-	if req.DeleteAfter {
-		if err := auditMutation(d, "file.delete", req.FromSource, fullArchivePath, "", "", "", func() error { return os.Remove(archiveReal) }); err != nil {
-			logger.Errorf("Failed to delete archive after extract: %v", err)
+	extractErr := auditMutation(d, "archive.extract", req.ToSource, fullDestPath, "", "", "", func() error {
+		e := extractNew(archiveReal, destReal, extract, func(relative string) bool {
+			return !idxTo.Config.Disabled && !idxTo.Config.ReadOnly &&
+				store.Access.PermittedFresh(idxTo.Path, path.Join("/", filepath.ToSlash(fullDestPath), relative), d.user.Username)
+		})
+		if e == nil && idxTo.RefreshDirectory(fullDestPath, true) != nil {
+			return safefile.ErrUncertain
 		}
+		return e
+	})
+	if extractErr != nil {
+		return fileActionStatus(extractErr)
 	}
 
 	return renderJSON(w, r, map[string]string{"path": req.Destination, "source": req.ToSource}, http.StatusOK)
@@ -701,13 +720,19 @@ func addFile(source string, path string, d *requestContext, tarWriter *tar.Write
 
 	// Check access control directly for each file and silently skip if access is denied
 	if !store.Access.Permitted(idx.Path, path, d.user.Username) {
+		if tracker != nil && tracker.strict {
+			return os.ErrPermission
+		}
 		return nil // Silently skip this file/folder
 	}
 	if d.share == nil {
 		tracker.add(path)
 	}
 
-	realPath, _, _ := idx.GetRealPath(path)
+	realPath, _, resolveErr := idx.GetRealPath(path)
+	if resolveErr != nil {
+		return resolveErr
+	}
 	info, err := os.Stat(realPath)
 	if err != nil {
 		return err
@@ -748,6 +773,9 @@ func addFile(source string, path string, d *requestContext, tarWriter *tar.Write
 				indexRelPath := utils.JoinPathAsUnix(path, relPath)
 				indexRelPath = filepath.ToSlash(indexRelPath)
 				if !store.Access.Permitted(idx.Path, indexRelPath, d.user.Username) {
+					if tracker != nil && tracker.strict {
+						return os.ErrPermission
+					}
 					if fileInfo.IsDir() {
 						return filepath.SkipDir
 					}
@@ -985,21 +1013,16 @@ func createTarGzWithLevel(d *requestContext, source string, w io.Writer, level i
 	} else {
 		gzWriter = gzip.NewWriter(w)
 	}
-	defer gzWriter.Close()
 	tarWriter := tar.NewWriter(gzWriter)
-	defer tarWriter.Close()
 
 	for _, filepath := range filenames {
-		err := addFile(source, filepath, d, tarWriter, nil, false, nil)
+		err := addFile(source, filepath, d, tarWriter, nil, false, &archiveMemberTracker{strict: true})
 		if err != nil {
 			logger.Errorf("Failed to add %s to TAR.GZ: %v", filepath, err)
 			return err
 		}
 	}
-	if err := tarWriter.Close(); err != nil {
-		return fmt.Errorf("failed to finalize TAR archive: %w", err)
-	}
-	return nil
+	return errors.Join(tarWriter.Close(), gzWriter.Close())
 }
 
 // BuildAndStreamArchive builds a zip or tar.gz for multi-file/directory download.
@@ -1305,7 +1328,7 @@ type archiveCreateRequest struct {
 	FromSource string `json:"fromSource"`
 	// Source name where the archive file will be written (optional; default: fromSource). Example: "backups"
 	ToSource string `json:"toSource"`
-	// Paths of files or directories to add; directories are walked; access-denied entries skipped (required). Example: ["/docs/file.txt", "/photos"]
+	// Paths of files or directories to add; directories are walked recursively (required). Example: ["/docs/file.txt", "/photos"]
 	Paths []string `json:"paths"`
 	// Full path where the archive will be created; use .zip or .tar.gz extension (required). Example: "/backups/my-archive.zip"
 	Destination string `json:"destination"`
@@ -1313,7 +1336,8 @@ type archiveCreateRequest struct {
 	Format string `json:"format"`
 	// Gzip compression level for tar.gz only, 0-9; 0 = default; ignored for zip (optional). Example: 6
 	Compression int `json:"compression"`
-	// If true, delete the source files/directories after successful archive creation (optional; requires delete permission). Example: true
+
+	// Deprecated. Only false is accepted. Example: false
 	DeleteAfter bool `json:"deleteAfter"`
 }
 
@@ -1327,7 +1351,8 @@ type unarchiveRequest struct {
 	Path string `json:"path"`
 	// Directory path on toSource to extract into (required). Example: "/projects/imported"
 	Destination string `json:"destination"`
-	// If true, delete the archive file after successful extraction (optional; default: false). Example: true
+
+	// Deprecated. Only false is accepted. Example: false
 	DeleteAfter bool `json:"deleteAfter"`
 }
 
@@ -1378,8 +1403,8 @@ func safeExtractPath(destDir, name string) (string, error) {
 	}
 	// Convert to platform separators so filepath.Join and os.Mkdir work correctly
 	abs := filepath.Join(destDir, filepath.FromSlash(relSlash))
-	if err = utils.CheckUserStoragePath(abs); err != nil {
-		return "", err
+	if utils.IsReservedStoragePath(relSlash) || strings.Contains(relSlash, ":") {
+		return "", os.ErrPermission
 	}
 	destAbs, err := filepath.Abs(destDir)
 	if err != nil {
@@ -1403,11 +1428,6 @@ func safeExtractPath(destDir, name string) (string, error) {
 // applyArchivedTimesAndPerm sets permission bits and modification time from an archive entry using
 func applyArchivedTimesAndPerm(path string, mode fs.FileMode, modTime time.Time) error {
 	switch {
-	case mode.Type() == fs.ModeSymlink:
-		if !modTime.IsZero() {
-			_ = os.Chtimes(path, modTime, modTime)
-		}
-		return nil
 	case mode.Type() == fs.ModeDir:
 		if p := mode.Perm(); p != 0 {
 			_ = os.Chmod(path, p)
@@ -1430,33 +1450,6 @@ func applyArchivedTimesAndPerm(path string, mode fs.FileMode, modTime time.Time)
 		}
 		return nil
 	}
-}
-
-// symlinkTargetStaysUnderDest rejects absolute targets and paths that would resolve outside destRoot.
-func symlinkTargetStaysUnderDest(destRoot, destPath, linkname string) error {
-	if linkname == "" {
-		return fmt.Errorf("empty symlink target")
-	}
-	if filepath.IsAbs(linkname) {
-		return fmt.Errorf("symlink has absolute target")
-	}
-	destAbs, err := filepath.Abs(destRoot)
-	if err != nil {
-		return err
-	}
-	resolved := filepath.Clean(filepath.Join(filepath.Dir(destPath), linkname))
-	if err = utils.CheckUserStoragePath(resolved); err != nil {
-		return err
-	}
-	resAbs, err := filepath.Abs(resolved)
-	if err != nil {
-		return err
-	}
-	sep := string(filepath.Separator)
-	if resAbs != destAbs && !strings.HasPrefix(resAbs, destAbs+sep) {
-		return fmt.Errorf("symlink target escapes destination directory")
-	}
-	return nil
 }
 
 // extractArchivedDir creates a directory from an archive entry and reapplies mode and mtime.
@@ -1482,11 +1475,14 @@ func extractArchivedRegularFile(destPath string, mode fs.FileMode, modTime time.
 	if perm == 0 {
 		perm = fileutils.EffectiveFilePerm()
 	}
-	out, err := os.OpenFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	out, err := os.OpenFile(destPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
 		return err
 	}
 	_, copyErr := io.Copy(out, src)
+	if copyErr == nil {
+		copyErr = out.Sync()
+	}
 	cerr := out.Close()
 	if copyErr != nil {
 		return copyErr
@@ -1495,25 +1491,6 @@ func extractArchivedRegularFile(destPath string, mode fs.FileMode, modTime time.
 		return cerr
 	}
 	return applyArchivedTimesAndPerm(destPath, mode, modTime)
-}
-
-// extractArchivedSymlink creates a symlink after validating the target stays under destRoot.
-func extractArchivedSymlink(destRoot, destPath, target string, modTime time.Time) error {
-	target = strings.TrimSpace(target)
-	symParent := filepath.Dir(destPath)
-	if err := os.MkdirAll(symParent, fileutils.EffectiveDirPerm()); err != nil {
-		return fmt.Errorf("mkdir %q: %w", symParent, err)
-	}
-	if err := symlinkTargetStaysUnderDest(destRoot, destPath, target); err != nil {
-		return err
-	}
-	if err := os.Remove(destPath); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if err := os.Symlink(target, destPath); err != nil {
-		return err
-	}
-	return applyArchivedTimesAndPerm(destPath, fs.ModeSymlink, modTime)
 }
 
 func extractZip(archivePath, destDir string) error {
@@ -1572,25 +1549,8 @@ func extractZip(archivePath, destDir string) error {
 			continue
 		}
 
-		if mode.Type() == fs.ModeSymlink {
-			var rc io.ReadCloser
-			rc, err = f.Open()
-			if err != nil {
-				return err
-			}
-			buf, rerr := io.ReadAll(rc)
-			rc.Close()
-			if rerr != nil {
-				return rerr
-			}
-			if err = extractArchivedSymlink(destDir, destPath, string(buf), f.Modified); err != nil {
-				return err
-			}
-			continue
-		}
-
 		if !mode.IsRegular() {
-			continue
+			return safefile.ErrInvalid
 		}
 
 		var rc io.ReadCloser
@@ -1644,19 +1604,13 @@ func extractTarGz(archivePath, destDir string) error {
 			if err = extractArchivedRegularFile(destPath, mode, h.ModTime, io.NopCloser(tr)); err != nil {
 				return err
 			}
-		case tar.TypeSymlink:
-			if err = extractArchivedSymlink(destDir, destPath, h.Linkname, h.ModTime); err != nil {
-				return err
-			}
 		default:
-			if h.Size > 0 {
-				if _, err = io.CopyN(io.Discard, tr, h.Size); err != nil {
-					return err
-				}
-			}
+			return safefile.ErrInvalid
 		}
 	}
-	return nil
+	// Read through the gzip trailer before publishing any entries.
+	_, trailerErr := io.Copy(io.Discard, gz)
+	return trailerErr
 }
 
 // computeArchiveSize returns the combined size of the given paths, respecting access rules.

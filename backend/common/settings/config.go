@@ -1036,7 +1036,7 @@ func SetDefaults(generate bool) Settings {
 				SingleClick:             false,
 				HideFileExt:             "",
 				ShowCopyPath:            false,
-				DeleteAfterArchive:      true,
+				DeleteAfterArchive:      false,
 				ViewMode:                "normal",
 				GallerySize:             3,
 			},

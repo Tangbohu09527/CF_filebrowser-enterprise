@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	auditdb "github.com/gtsteffaniak/filebrowser/backend/database/audit"
 	"net/http"
@@ -14,11 +15,14 @@ import (
 	"time"
 
 	"github.com/gtsteffaniak/filebrowser/backend/adapters/fs/files"
+	"github.com/gtsteffaniak/filebrowser/backend/adapters/fs/fileutils"
 	"github.com/gtsteffaniak/filebrowser/backend/common/errors"
+	"github.com/gtsteffaniak/filebrowser/backend/common/safefile"
 	"github.com/gtsteffaniak/filebrowser/backend/common/utils"
 	"github.com/gtsteffaniak/filebrowser/backend/indexing"
 	"github.com/gtsteffaniak/filebrowser/backend/indexing/iteminfo"
 	"github.com/gtsteffaniak/filebrowser/backend/preview"
+	"github.com/gtsteffaniak/filebrowser/backend/trash"
 	"github.com/gtsteffaniak/go-cache/cache"
 	"github.com/gtsteffaniak/go-logger/logger"
 )
@@ -596,7 +600,7 @@ func resourcePostHandler(w http.ResponseWriter, r *http.Request, d *requestConte
 	}
 
 	// Check access control for the target path
-	if !store.Access.Permitted(idx.Path, path, filePermUser.Username) {
+	if !store.Access.Permitted(idx.Path, fullIndexPath, filePermUser.Username) {
 		return http.StatusForbidden, fmt.Errorf("access denied to path %s", path)
 	}
 
@@ -609,24 +613,23 @@ func resourcePostHandler(w http.ResponseWriter, r *http.Request, d *requestConte
 
 	// Check permissions and file/folder conflicts before any write.
 	uploadAction := auditdb.ActionFileUpload
-	if stat, statErr := os.Stat(realPath); statErr == nil {
+	var destination fileutils.Destination
+	if stat, statErr := os.Lstat(realPath); statErr == nil {
 		uploadAction = auditdb.ActionFileModify
 		if d.share == nil && !d.user.Permissions.Modify {
 			return http.StatusForbidden, fmt.Errorf("user is not allowed to modify")
 		}
 
-		// Path exists, check for type conflicts
-		existingIsDir := stat.IsDir()
-		requestingDir := isDir
-
-		if r.URL.Query().Get("override") != "true" {
+		if stat.IsDir() && !isDir && chunkOffsetStr != "" && r.URL.Query().Get("override") == "true" {
+			// Existing chunk clients distinguish an invalid publish target
+			// from a 409, for which they offer to replace the file again.
+			return http.StatusInternalServerError, fmt.Errorf("upload target is a directory")
+		}
+		if r.URL.Query().Get("override") != "true" || stat.IsDir() != isDir || stat.Mode()&os.ModeSymlink != 0 {
 			return http.StatusConflict, nil
 		}
-
-		// If type mismatch (file vs folder or folder vs file) and not overriding
-		if existingIsDir != requestingDir && r.URL.Query().Get("override") != "true" {
-			logger.Debugf("Type conflict detected in chunked: existing is dir=%v, requesting dir=%v at path=%v", existingIsDir, requestingDir, realPath)
-			return http.StatusConflict, nil
+		if !isDir {
+			destination = replaceDestination(d, idx, fullIndexPath, stat)
 		}
 	} else if os.IsNotExist(statErr) {
 		if d.share == nil && !d.user.Permissions.Create {
@@ -855,9 +858,12 @@ func resourcePostHandler(w http.ResponseWriter, r *http.Request, d *requestConte
 			}
 		}
 		err = auditMutation(d, uploadAction, source, fullIndexPath, "", "", "", func() error {
-			return files.MoveResource(false, source, source, tempFilePath, realPath, store.Share, store.Access)
+			return files.MoveResource(false, source, source, tempFilePath, realPath, destination, store.Share, store.Access)
 		})
 		if err != nil {
+			if stderrors.Is(err, safefile.ErrUncertain) || stderrors.Is(err, trash.ErrUncertain) {
+				return http.StatusServiceUnavailable, safefile.ErrUncertain
+			}
 			if tracked {
 				if resultErr := store.ChunkUploads.SetState(sessionKey, uploadFailed, chunkUploadTempTTL); resultErr != nil {
 					logger.Errorf("could not record failed upload: %v", resultErr)
@@ -865,7 +871,7 @@ func resourcePostHandler(w http.ResponseWriter, r *http.Request, d *requestConte
 			}
 			logger.Debugf("could not move file from %v to %v: %v", tempFilePath, realPath, err)
 			removeChunkUploadTemp(tempFilePath)
-			return http.StatusInternalServerError, fmt.Errorf("could not move file from chunked folder to destination: %v", err)
+			return fileActionStatus(err)
 		}
 		stopChunkUploadTempCleanup(tempFilePath)
 		if tracked {
@@ -886,7 +892,7 @@ func resourcePostHandler(w http.ResponseWriter, r *http.Request, d *requestConte
 		preview.DelThumbs(r.Context(), *fileInfo)
 	}
 
-	err = auditMutation(d, uploadAction, fileOpts.Source, fullIndexPath, "", "", "", func() error { return files.WriteFile(fileOpts.Source, fullIndexPath, r.Body) })
+	err = auditMutation(d, uploadAction, fileOpts.Source, fullIndexPath, "", "", "", func() error { return files.WriteFileTo(fileOpts.Source, fullIndexPath, r.Body, &destination) })
 	if err != nil {
 		logger.Debugf("error writing file: %v", err)
 		return errToStatus(err), err
@@ -938,7 +944,13 @@ func resourcePutHandler(w http.ResponseWriter, r *http.Request, d *requestContex
 	}
 
 	// Check target permissions before WriteFile can create or truncate it.
-	stat, statErr := os.Stat(filepath.Join(idx.Path + fullIndexPath))
+	target := filepath.Join(idx.Path, filepath.FromSlash(fullIndexPath))
+	unlock, ok := tryLockChunkUploadTarget(target)
+	if !ok {
+		return http.StatusConflict, os.ErrExist
+	}
+	defer unlock()
+	stat, statErr := os.Lstat(target)
 	if statErr == nil {
 		if !d.user.Permissions.Modify {
 			return http.StatusForbidden, fmt.Errorf("user is not allowed to modify")
@@ -958,13 +970,15 @@ func resourcePutHandler(w http.ResponseWriter, r *http.Request, d *requestContex
 	if os.IsNotExist(statErr) {
 		mutation = auditdb.ActionFileUpload
 	}
-	err = auditMutation(d, mutation, source, fullIndexPath, "", "", "", func() error { return files.WriteFile(source, fullIndexPath, r.Body) })
+	err = auditMutation(d, mutation, source, fullIndexPath, "", "", "", func() error {
+		return files.WriteFileTo(source, fullIndexPath, r.Body, &fileutils.Destination{Existing: stat})
+	})
 	return errToStatus(err), err
 }
 
 // resourcePatchHandler performs a patch operation (e.g., move, copy, rename) on resources.
 // @Summary Move, copy, or rename resources
-// @Description Performs move, copy, or rename operations on multiple resources. All operations are performed atomically.
+// @Description Performs move, copy, or rename operations on multiple resources. Every item is reported independently. Conflicting directories are never merged.
 // @Tags Resources
 // @Accept json
 // @Produce json
@@ -974,6 +988,8 @@ func resourcePutHandler(w http.ResponseWriter, r *http.Request, d *requestContex
 // @Failure 400 {object} map[string]string "Bad request - invalid JSON or parameters"
 // @Failure 403 {object} map[string]string "Forbidden"
 // @Failure 404 {object} map[string]string "Resource not found"
+// @Failure 409 {object} MoveCopyResponse "Name conflict"
+// @Failure 503 {object} MoveCopyResponse "Check the result before retrying"
 // @Failure 500 {object} MoveCopyResponse "All operations failed"
 // @Router /api/resources [patch]
 func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestContext) (int, error) {
@@ -996,8 +1012,8 @@ func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 		return http.StatusBadRequest, fmt.Errorf("items array cannot be empty")
 	}
 
-	if req.Action == "" {
-		return http.StatusBadRequest, fmt.Errorf("action is required (copy, move, or rename)")
+	if (req.Action != "copy" && req.Action != "move" && req.Action != "rename") || (req.Overwrite && req.Rename) {
+		return http.StatusBadRequest, fmt.Errorf("specify a valid action and only one conflict option")
 	}
 
 	response := MoveCopyResponse{
@@ -1005,6 +1021,11 @@ func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 		Failed:    make([]MoveCopyItem, 0),
 	}
 
+	conflicts := 0
+	uncertain := false
+	// An explicit replace decision applies to pre-existing targets only, never
+	// to a second item of the same batch mapped onto an earlier destination.
+	written := make(map[string]bool)
 	// Process each item
 	for _, item := range req.Items {
 
@@ -1032,8 +1053,8 @@ func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 			response.Failed = append(response.Failed, item)
 			continue
 		}
-		item.FromPath = cleanFromPath
-		item.ToPath = cleanToPath
+		item.FromPath = filepath.ToSlash(cleanFromPath)
+		item.ToPath = filepath.ToSlash(cleanToPath)
 
 		// Get user scopes for both sources
 		// For shares, paths are already absolute, so use empty scope
@@ -1082,24 +1103,8 @@ func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 			continue
 		}
 
-		if srcIdx.Config.ReadOnly && req.Action == "move" {
-			item.Message = "From source is read-only and cannot be moved"
-			if d.share != nil {
-				response.Failed = append(response.Failed, MoveCopyItem{
-					Message: item.Message,
-				})
-				continue
-			}
-		}
-
-		if dstIdx.Config.ReadOnly {
-			item.Message = "destination source is read-only"
-			if d.share != nil {
-				response.Failed = append(response.Failed, MoveCopyItem{
-					Message: item.Message,
-				})
-				continue
-			}
+		if srcIdx.Config.Disabled || dstIdx.Config.Disabled || dstIdx.Config.ReadOnly || (srcIdx.Config.ReadOnly && req.Action != "copy") {
+			item.Message = "source is read-only or unavailable"
 			response.Failed = append(response.Failed, item)
 			continue
 		}
@@ -1169,11 +1174,12 @@ func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 			response.Failed = append(response.Failed, item)
 			continue
 		}
-		realDest := parentDir + "/" + filepath.Base(item.ToPath)
+		realDest := filepath.Join(parentDir, filepath.Base(item.ToPath))
 
 		// Auto-rename if requested
 		if req.Rename {
 			realDest = addVersionSuffix(realDest)
+			item.ToPath = path.Join(path.Dir(filepath.ToSlash(item.ToPath)), filepath.Base(realDest))
 		}
 
 		// Validate move/rename operation to prevent circular references
@@ -1201,29 +1207,54 @@ func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 			return http.StatusInternalServerError, relErr
 		}
 		err = auditMutation(d, auditdb.Action("file."+req.Action), item.FromSource, filepath.ToSlash(logicalSrc), item.ToSource, filepath.ToSlash(logicalDest), "", func() error {
+			if written[realDest] {
+				return os.ErrExist
+			}
+			if !store.Access.PermittedFresh(srcIdx.Path, "/"+filepath.ToSlash(logicalSrc), d.user.Username) ||
+				!store.Access.PermittedFresh(dstIdx.Path, "/"+filepath.ToSlash(logicalDest), d.user.Username) {
+				return os.ErrPermission
+			}
+			unlock, locked := tryLockChunkUploadTarget(realDest)
+			if !locked {
+				return os.ErrExist
+			}
+			defer unlock()
+			var dest fileutils.Destination
+			if previous, statErr := os.Lstat(realDest); statErr == nil {
+				if !req.Overwrite || isSrcDir || !previous.Mode().IsRegular() {
+					return os.ErrExist
+				}
+				if d.share != nil && !d.share.AllowReplacements {
+					return os.ErrPermission
+				}
+				dest = replaceDestination(d, dstIdx, logicalDest, previous)
+			} else if !os.IsNotExist(statErr) {
+				return statErr
+			}
 			return patchAction(r.Context(), patchActionParams{
-				action:   req.Action,
-				srcIndex: item.FromSource,
-				dstIndex: item.ToSource,
-				src:      realSrc,
-				dst:      realDest,
-				d:        d,
-				isSrcDir: isSrcDir,
+				destination: dest,
+				action:      req.Action,
+				srcIndex:    item.FromSource,
+				dstIndex:    item.ToSource,
+				src:         realSrc,
+				dst:         realDest,
+				d:           d,
+				isSrcDir:    isSrcDir,
 			})
 		})
 		if err != nil {
-			logger.Errorf("Could not run patch action. src=%v dst=%v err=%v", realSrc, realDest, err)
-			if d.share != nil {
-				item.Message = "could not run patch action"
-				response.Failed = append(response.Failed, MoveCopyItem{
-					Message: item.Message,
-				})
-				continue
+			code, reason := fileActionStatus(err)
+			if code == http.StatusConflict {
+				conflicts++
 			}
-			item.Message = err.Error()
+			if code == http.StatusServiceUnavailable {
+				uncertain = true
+			}
+			item.Message = reason.Error()
 			response.Failed = append(response.Failed, item)
 			continue
 		}
+		written[realDest] = true
 
 		// Success
 		response.Succeeded = append(response.Succeeded, item)
@@ -1253,8 +1284,14 @@ func resourcePatchHandler(w http.ResponseWriter, r *http.Request, d *requestCont
 	// Determine status code based on results
 	statusCode := http.StatusOK
 	if len(response.Failed) > 0 && len(response.Succeeded) == 0 {
-		// All operations failed - return 500 error
-		statusCode = http.StatusInternalServerError
+		switch {
+		case uncertain:
+			statusCode = http.StatusServiceUnavailable
+		case conflicts == len(response.Failed):
+			statusCode = http.StatusConflict
+		default:
+			statusCode = http.StatusInternalServerError
+		}
 	} else if len(response.Failed) > 0 && len(response.Succeeded) > 0 {
 		// Some succeeded, some failed - return 207 multi-status
 		statusCode = http.StatusMultiStatus
@@ -1280,19 +1317,20 @@ func addVersionSuffix(source string) string {
 }
 
 type patchActionParams struct {
-	action   string
-	srcIndex string
-	dstIndex string
-	src      string
-	dst      string
-	d        *requestContext
-	isSrcDir bool
+	destination fileutils.Destination
+	action      string
+	srcIndex    string
+	dstIndex    string
+	src         string
+	dst         string
+	d           *requestContext
+	isSrcDir    bool
 }
 
 func patchAction(ctx context.Context, params patchActionParams) error {
 	switch params.action {
 	case "copy":
-		err := files.CopyResource(params.isSrcDir, params.srcIndex, params.dstIndex, params.src, params.dst)
+		err := files.CopyResource(params.isSrcDir, params.srcIndex, params.dstIndex, params.src, params.dst, params.destination)
 		return err
 	case "rename", "move":
 		idx := indexing.GetIndex(params.srcIndex)
@@ -1319,7 +1357,7 @@ func patchAction(ctx context.Context, params patchActionParams) error {
 
 		// delete thumbnails
 		preview.DelThumbs(ctx, *fileInfo)
-		return files.MoveResource(params.isSrcDir, params.srcIndex, params.dstIndex, params.src, params.dst, store.Share, store.Access)
+		return files.MoveResource(params.isSrcDir, params.srcIndex, params.dstIndex, params.src, params.dst, params.destination, store.Share, store.Access)
 	default:
 		return fmt.Errorf("unsupported action %s: %w", params.action, errors.ErrInvalidRequestParams)
 	}

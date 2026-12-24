@@ -25,11 +25,7 @@
         >
           {{ $t("general.path", { suffix: ":" }) }} {{ destPath }}{{ destSource ? ` (${destSource})` : "" }}
         </div>
-        <div class="unarchive-options settings-items">
-          <ToggleSwitch class="item" v-model="deleteAfter" 
-            :name="$t('profileSettings.deleteAfterArchive')"
-            :description="$t('profileSettings.deleteAfterArchiveDescription')" />
-        </div>
+        <p class="unarchive-options">{{ $t("prompts.archiveKeepOriginals") }}</p>
       </template>
     </div>
   </div>
@@ -126,11 +122,10 @@ import { resourcesApi } from "@/api";
 import { goToItem } from "@/utils/url";
 import FileList from "@/components/files/FileList.vue";
 import LoadingSpinner from "@/components/LoadingSpinner.vue";
-import ToggleSwitch from "@/components/settings/ToggleSwitch.vue";
 
 export default {
   name: "unarchive",
-  components: { FileList, LoadingSpinner, ToggleSwitch },
+  components: { FileList, LoadingSpinner },
   props: {
     item: {
       type: Object,
@@ -142,7 +137,6 @@ export default {
       destPath: "/",
       destSource: null,
       destType: null,
-      deleteAfter: state.user?.deleteAfterArchive === true,
       isLoading: false,
       showFileList: false,
       showNewDirInput: false,
@@ -150,10 +144,6 @@ export default {
     };
   },
   watch: {
-    deleteAfter(newVal) {
-      // Update the user preference in real time
-      mutations.updateCurrentUser({ deleteAfterArchive: newVal });
-    },
     showFileList(newVal) {
       if (!newVal) {
         this.showNewDirInput = false;
@@ -264,7 +254,7 @@ export default {
       }
     },
     async submit() {
-      if (!this.destPath || !this.isDirSelection) return;
+      if (this.isLoading || !this.destPath || !this.isDirSelection) return;
       this.isLoading = true;
       try {
         const toSource = this.destSource || this.itemSource;
@@ -273,7 +263,6 @@ export default {
           toSource: toSource !== this.itemSource ? toSource : undefined,
           path: this.itemPath,
           destination: this.destPath,
-          deleteAfter: this.deleteAfter,
         });
         mutations.setReload(true);
         mutations.closeTopPrompt();

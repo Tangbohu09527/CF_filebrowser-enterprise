@@ -102,6 +102,11 @@ func auditMutation(d *requestContext, action auditdb.Action, source, filename, t
 		}
 	}
 	_, saveErr := store.Audit.Finalize(ev.RequestID, auditdb.Finalization{Result: result, HTTPStatus: &status})
+	if saveErr != nil && err == nil {
+		// The mutation ran successfully. Never invite replay when just the
+		// receipt failed to settle; recovery will reconcile the pending row.
+		return errors.Join(safefile.ErrUncertain, saveErr)
+	}
 	return errors.Join(err, saveErr)
 }
 

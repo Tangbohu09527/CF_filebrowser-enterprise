@@ -145,6 +145,9 @@
     "passkeyLogin": "使用通行密鑰"
   },
   "prompts": {
+    "archiveKeepOriginals": "保留原件，不覆蓋同名檔案。確認結果後，可單獨將原件移入回收站。",
+    "archiveConflict": "已有同名檔案，請更換名稱或選擇其他資料夾。",
+    "archiveCheckResult": "未能確認操作結果。請檢查目標資料夾並保留原件，勿重複提交。",
     "cancelling": "正在取消上傳…",
     "cancelPending": "取消作業待處理。連線後再試一次。",
     "retryUploadCancel": "重試取消",
@@ -459,8 +462,6 @@
     "hideFileExtDescription": "空格分隔的副檔名列表。在此欄位中輸入的副檔名將從所有使用者介面中隱藏（視覺上，如清單或檔案樹）——它們仍然可存取。",
     "preferEditorForMarkdown": "優先使用編輯器開啟 Markdown 檔案",
     "preferEditorForMarkdownDescription": "啟用後，Markdown 檔案將首先在編輯器中開啟，而不是 Markdown 檢視器。",
-    "deleteAfterArchive": "建立/解壓縮封存檔後刪除來源檔案",
-    "deleteAfterArchiveDescription": "啟用後，成功建立或解壓縮封存檔後會刪除來源檔案。",
     "hideFilesInTree": "在樹狀導覽中隱藏檔案",
     "hideFilesInTreeDescription": "啟用後，側邊欄樹狀導覽中僅顯示資料夾。",
     "setDateFormat": "設定精確的日期格式",
