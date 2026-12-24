@@ -121,9 +121,13 @@ class UploadManager {
     }
 
     const newUploads = [];
+    // Keep parent identity local to this selection, even for two drops at the
+    // same path. Independent branches can still use the concurrency limit.
+    const parents = new Map();
+    const parentOf = path => parents.get(path.slice(0, path.lastIndexOf("/") + 1));
 
     if (dirs.size > 0) {
-      // Sort paths to ensure parent directories are created before children.
+      // Build parents before linking descendants.
       const sortedDirs = [...dirs].sort();
 
       for (const dir of sortedDirs) {
@@ -137,12 +141,13 @@ class UploadManager {
           progress: 0,
           status: "pending",
           type: "directory",
-          isToplevelDir: pathParts.length === 1,
+          parent: parentOf(dir.slice(0, -1)),
           path: `${basePath}${dir}`,
           source, shareHash,
           overwrite: overwrite || approved.has(pathParts[0]),
         };
 
+        parents.set(dir, upload);
         newUploads.push(upload);
       }
     }
@@ -161,7 +166,8 @@ class UploadManager {
         chunkOffset: 0,
         status: "pending", // pending, uploading, paused, completed, error
         xhr: null,
-        path: destinationPath, // Full destination path
+        path: destinationPath,
+        parent: parentOf(relativePath),
         source, shareHash,
         overwrite: overwrite || (relativePath.includes("/") && approved.has(relativePath.split("/")[0])),
         lastProgressTime: null, // Track when progress was last updated
@@ -190,23 +196,18 @@ class UploadManager {
     }
 
     const maxConcurrent = state.user?.fileLoading?.maxConcurrentUpload || 3;
-    while (
-      this.activeUploads < maxConcurrent &&
-      this.hasPending()
-    ) {
-      const upload = this.queue.find((item) => item.status === "pending");
-      if (upload) {
-        this.start(upload.id);
-      }
+    while (this.activeUploads < maxConcurrent) {
+      const upload = this.nextPending();
+      if (!upload) break;
+      this.start(upload.id);
     }
 
     // Update isUploading state based on whether there are active or pending uploads
-    const hasActiveOrPending = this.activeUploads > 0 || this.hasPending();
+    const hasActiveOrPending = this.activeUploads > 0 || !!this.nextPending();
     mutations.setIsUploading(hasActiveOrPending);
 
     // Only reload when we transition from having active uploads to having none
-    const hasNoActiveOrPending = this.activeUploads === 0 && !this.hasPending();
-    if (this.hadActiveUploads && hasNoActiveOrPending) {
+    if (this.hadActiveUploads && !hasActiveOrPending) {
       // Only reload if there are no errors or conflicts - keep prompt open so users can see and retry
       const hasErrorsOrConflicts = this.queue.some((item) =>
         item.status === "error" || item.status === "conflict"
@@ -220,7 +221,7 @@ class UploadManager {
 
   start(id) {
     const upload = this.findById(id);
-    if (upload?.status !== "pending") {
+    if (upload?.status !== "pending" || (upload.parent && upload.parent.status !== "completed")) {
       console.log(
         `upload.js: Cannot start upload for id ${id}. Status is not 'pending' or upload not found.`,
         upload
@@ -267,6 +268,7 @@ class UploadManager {
     // Small files use a single tracked chunk too. After a lost response
     // a retry checks the same receipt instead of offering another overwrite.
     try {
+      let finalizePartial = false;
       if (upload.uploadId) {
         const result = await this.requestUploadSession(upload, "status");
         if (upload.status !== "uploading") return;
@@ -278,14 +280,20 @@ class UploadManager {
           upload.uploadId = null;
           upload.chunkOffset = 0;
         } else if (result.state === "partial") {
+          if (!Number.isSafeInteger(result.offset) || result.offset < 0 || result.offset > upload.size) {
+            throw new Error(i18n.global.t("prompts.uploadStatusUnknown"));
+          }
           upload.chunkOffset = result.offset;
+          // A full temporary file can survive a restart before publication.
+          // Finish with an empty chunk at the same offset and verify its receipt.
+          finalizePartial = result.offset === upload.size;
         } else if (result.state !== "missing" || upload.chunkOffset !== 0) {
           throw new Error(i18n.global.t("prompts.uploadStatusUnknown"));
         }
       }
       upload.uploadId ||= randomUuid();
 
-      let sendEmpty = upload.size === 0;
+      let sendEmpty = upload.size === 0 || finalizePartial;
       while ((sendEmpty || upload.chunkOffset < upload.size) && upload.status === "uploading") {
         sendEmpty = false;
         const offset = upload.chunkOffset;
@@ -310,6 +318,12 @@ class UploadManager {
         upload.chunkOffset = offset + chunk.size;
       }
 
+      if (finalizePartial && upload.status === "uploading") {
+        const result = await this.requestUploadSession(upload, "status");
+        if (result.state !== "completed") {
+          throw new Error(i18n.global.t("prompts.uploadStatusUnknown"));
+        }
+      }
       if (upload.status === "uploading") this.markCompleted(upload);
     } catch (err) {
       if (upload.status === "uploading") await this.handleUploadError(upload, err);
@@ -361,11 +375,20 @@ class UploadManager {
         this.resume(upload.id);
       }
     });
+    this.processQueue();
   }
 
   pause(id) {
     const upload = this.findById(id);
     if (upload?.status !== "uploading") return;
+    if (upload.type === "directory") {
+      // Let mkdir finish once. Pause its waiting children so the resume
+      // button remains available even if no file request has started yet.
+      for (const job of this.queue) {
+        if (job.status === "pending" && job.parent?.id === id) job.status = "paused";
+      }
+      return;
+    }
     upload.status = "paused";
     upload.xhr?.abort();
     this.clearProgressTimeout(id);
@@ -398,7 +421,7 @@ class UploadManager {
   }
 
   updateProgress(upload, progress) {
-    upload.progress = progress;
+    upload.progress = Math.min(progress, 99);
     upload.lastProgressTime = Date.now();
     upload.connectionIssue = false; // Clear connection issue on successful progress
     // Reset the timeout whenever we get progress
@@ -413,7 +436,7 @@ class UploadManager {
       upload.connectionIssue = false; // Clear connection issue on resume
       const progress =
         upload.size > 0 ? (upload.chunkOffset / upload.size) * 100 : 0;
-      upload.progress = Math.round(progress * 10) / 10;
+      upload.progress = Math.min(Math.round(progress * 10) / 10, 99);
       this.processQueue();
     }
   }
@@ -442,8 +465,21 @@ class UploadManager {
     } else {
       upload.xhr?.abort();
     }
-    const index = this.queue.findIndex((item) => item.id === id);
-    if (index !== -1) this.queue.splice(index, 1);
+    this.removeJob(upload);
+    this.processQueue();
+  }
+
+  removeJob(upload) {
+    // A cancelled or discarded parent must not leave blocked jobs in the queue.
+    const removed = new Set([upload.id]);
+    if (upload.type === "directory" && upload.status !== "completed") {
+      for (const job of this.queue) {
+        if (job.parent && removed.has(job.parent.id)) removed.add(job.id);
+      }
+    }
+    for (let i = this.queue.length - 1; i >= 0; i--) {
+      if (removed.has(this.queue[i].id)) this.queue.splice(i, 1);
+    }
   }
 
   retry(id, overwrite = false) {
@@ -470,7 +506,7 @@ class UploadManager {
       if (state.user.fileLoading?.clearAll) {
         if (status === "error" || status === "conflict" || status === "paused") {
           this.clearProgressTimeout(upload.id);
-          this.queue.splice(i, 1);
+          this.removeJob(upload);
         }
       }
     }
@@ -484,8 +520,9 @@ class UploadManager {
     return this.queue.find((item) => item.id === id);
   }
 
-  hasPending() {
-    return this.queue.some((item) => item.status === "pending");
+  nextPending() {
+    return this.queue.find(job => job.status === "pending" &&
+      (!job.parent || job.parent.status === "completed"));
   }
 
   async handleUploadError(upload, err) {

@@ -1,17 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('@/i18n', () => ({ default: { global: { t: key => key } } }));
-vi.mock('@/api', () => ({ resourcesApi: { post: vi.fn(), manageUploadSession: vi.fn(), moveCopy: vi.fn() } }));
+vi.mock('@/api', () => ({ resourcesApi: { post: vi.fn(), postPublic: vi.fn(), manageUploadSession: vi.fn(), moveCopy: vi.fn() } }));
 vi.mock('@/store', () => ({
   state: { user: { fileLoading: {} }, req: { source: 'docs', path: '/', items: [{ name: 'existing' }, { name: 'other' }] } },
   mutations: { closeTopPrompt: vi.fn(), setIsUploading: vi.fn(), setReload: vi.fn() },
 }));
-vi.mock('@/store/getters', () => ({ getters: { isShare: () => false } }));
+vi.mock('@/store/getters', () => ({ getters: { isShare: vi.fn(() => false) } }));
 vi.mock('@/utils', () => ({ url: {} }));
 vi.mock('@/utils/randomUuid', () => ({ randomUuid: () => 'test-file-uuid' }));
 vi.mock('@/notify', () => ({ notify: { showError: vi.fn() } }));
 vi.mock('@/store/eventBus', () => ({ eventBus: { emit: vi.fn() } }));
 vi.mock('@/components/LoadingSpinner.vue', () => ({ default: {} }));
 import { resourcesApi } from '@/api';
+import { state } from '@/store';
+import { getters } from '@/store/getters';
 import { uploadManager as manager } from './upload';
 import Rename from '@/components/prompts/Rename.vue';
 
@@ -76,6 +78,101 @@ describe('upload decisions stay within the selected folder', () => {
     const [job] = await manager.add('/', [item('pending.txt')]);
     job.uploadId = 'test-pending';
     resourcesApi.manageUploadSession.mockResolvedValueOnce({ state: 'committing' });
+    await manager.startFileUpload(job);
+    expect(job.status).toBe('error');
+    expect(resourcesApi.post).not.toHaveBeenCalled();
+  });
+});
+
+describe('folder ordering and final chunk acknowledgement', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    state.shareInfo = { hash: 'isolated-share' };
+    manager.queue.splice(0);
+    manager.isOverallPaused = true;
+    manager.setOnConflict(() => { throw new Error('prompt without a known conflict'); });
+  });
+
+  it.each([false, true])('waits for parents and a conflict decision before sending children (shared=%s)', async shared => {
+    getters.isShare.mockReturnValue(shared);
+    const post = shared ? resourcesApi.postPublic : resourcesApi.post;
+    let fail;
+    post.mockResolvedValue('');
+    post.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    await manager.add('/target/', [item('pack/sub/a.png'), item('separate.jpg')]);
+    manager.isOverallPaused = false;
+    await manager.processQueue();
+    const outstanding = post.mock.calls.map(call => call[1]);
+    fail({ response: { status: 409 } });
+    await vi.waitFor(() => expect(manager.activeUploads).toBe(0));
+    expect(outstanding).toEqual(['/target/pack/', '/target/separate.jpg']);
+    expect(post).toHaveBeenCalledTimes(2);
+    const parent = manager.queue[0];
+    expect(parent.status).toBe('conflict');
+    let resolveChild;
+    post.mockResolvedValueOnce('').mockImplementationOnce(() => new Promise(resolve => { resolveChild = resolve; }));
+    manager.retry(parent.id, true);
+    await vi.waitFor(() => expect(resolveChild).toBeTypeOf('function'));
+    expect(post.mock.calls.map(call => call[1])).toEqual([
+      '/target/pack/', '/target/separate.jpg', '/target/pack/', '/target/pack/sub/',
+    ]);
+    resolveChild('');
+    await vi.waitFor(() => expect(manager.activeUploads).toBe(0));
+    expect(post.mock.calls[4][1]).toBe('/target/pack/sub/a.png');
+    expect(post.mock.calls[4][3]).toBe(false);
+    expect(manager.queue.every(job => job.status === 'completed')).toBe(true);
+  });
+
+  it('keeps a child resumable if pause-all happens while its folder is being created', async () => {
+    let release;
+    resourcesApi.post.mockResolvedValue('').mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    await manager.add('/', [item('pack/a.png')]);
+    manager.isOverallPaused = false;
+    await manager.processQueue();
+    await manager.pauseAll();
+    release('');
+    await vi.waitFor(() => expect(manager.activeUploads).toBe(0));
+    expect(manager.queue[1].status).toBe('paused');
+    manager.resumeAll();
+    await vi.waitFor(() => expect(manager.activeUploads).toBe(0));
+    expect(manager.queue.map(job => job.status)).toEqual(['completed', 'completed']);
+    expect(resourcesApi.post).toHaveBeenCalledTimes(2);
+  });
+
+  it('cancels only the blocked branch of this selection', async () => {
+    await manager.add('/', [item('new/sub/a.jpg')]);
+    await manager.add('/', [item('new/b.jpg')]);
+    const first = manager.queue[0];
+    first.status = 'conflict';
+    await manager.cancel(first.id);
+    expect(manager.queue.map(job => job.path)).toEqual(['/new/', '/new/b.jpg']);
+  });
+
+  it.each(['completed', 'committing', 'missing', 'partial'])('finishes a full-size partial only with a completed receipt (%s)', async state => {
+    const [job] = await manager.add('/', [item('photo.jpg')]);
+    job.uploadId = 'prior';
+    resourcesApi.manageUploadSession.mockResolvedValueOnce({state: 'partial', offset: job.size})
+      .mockResolvedValueOnce({state, offset: job.size});
+    resourcesApi.post.mockResolvedValueOnce('');
+    await manager.startFileUpload(job);
+    expect(resourcesApi.post).toHaveBeenCalledOnce();
+    expect(resourcesApi.post.mock.calls[0][2].size).toBe(0);
+    expect(resourcesApi.post.mock.calls[0][5]).toMatchObject({
+      'X-File-Upload-ID': 'prior', 'X-File-Chunk-Offset': job.size, 'X-File-Total-Size': job.size,
+    });
+    expect(resourcesApi.manageUploadSession).toHaveBeenCalledTimes(2);
+    if (state === 'completed') {
+      expect(job.status).toBe('completed');
+      expect(job.progress).toBe(100);
+    } else {
+      expect(job.status).toBe('error');
+      expect(job.progress).toBeLessThan(100);
+    }
+  });
+  it.each([-1, 999, undefined])('rejects an invalid saved offset %s', async offset => {
+    const [job] = await manager.add('/', [item('document.pdf')]);
+    job.uploadId = 'prior';
+    resourcesApi.manageUploadSession.mockResolvedValueOnce({state: 'partial', offset});
     await manager.startFileUpload(job);
     expect(job.status).toBe('error');
     expect(resourcesApi.post).not.toHaveBeenCalled();

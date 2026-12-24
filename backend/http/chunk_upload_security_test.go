@@ -398,6 +398,12 @@ func snapshotChunkTemps(t *testing.T, finalPath string) []chunkTempSnapshot {
 	if err != nil {
 		t.Fatalf("glob chunk temporary files for %q: %v", finalPath, err)
 	}
+	// Observe both layouts on disk independently of the parser under test.
+	compact, err := filepath.Glob(filepath.Join(filepath.Dir(finalPath), chunkUploadTargetID(finalPath)+".*.uploading.tmp"))
+	if err != nil {
+		t.Fatalf("glob compact temporary files: %v", err)
+	}
+	matches = append(matches, compact...)
 	snapshots := make([]chunkTempSnapshot, 0, len(matches))
 	for _, match := range matches {
 		data, readErr := os.ReadFile(match)

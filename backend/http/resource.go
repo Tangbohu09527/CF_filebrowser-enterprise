@@ -715,7 +715,7 @@ func resourcePostHandler(w http.ResponseWriter, r *http.Request, d *requestConte
 				return http.StatusConflict, fmt.Errorf("upload is %s", state)
 			}
 		}
-		outFile, tempFilePath, created, status, openErr := openChunkUploadFile(realPath, sessionKey, offset)
+		outFile, tempFilePath, created, status, openErr := openChunkUploadFile(realPath, sessionKey, offset, tracked)
 		if openErr != nil {
 			return status, openErr
 		}
