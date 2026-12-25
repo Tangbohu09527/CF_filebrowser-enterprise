@@ -128,11 +128,13 @@ func auditFileChange(d *requestContext, action auditdb.Action, source, filename,
 	return errors.Join(err, saveErr)
 }
 
+// Purge removes only historical bytes. The original trash or overwrite already
+// reported the live change, and another file may now occupy that path.
 func fileMutation(action auditdb.Action) bool {
 	switch action {
 	case auditdb.ActionFileUpload, auditdb.ActionFileModify, auditdb.ActionFileMkdir,
 		auditdb.ActionFileMove, auditdb.ActionFileRename, auditdb.ActionFileCopy,
-		auditdb.ActionFileDelete, auditdb.ActionFileTrash, auditdb.ActionFilePurge,
+		auditdb.ActionFileDelete, auditdb.ActionFileTrash,
 		auditdb.ActionFileRestore, auditdb.ActionArchiveCreate, auditdb.ActionArchiveExtract,
 		auditdb.ActionOnlyOfficeSave, auditdb.ActionWebDAVWrite:
 		return true
@@ -265,12 +267,11 @@ func fileChangesHandler(w http.ResponseWriter, r *http.Request, d *requestContex
 			continue
 		}
 		from, to := scoped(ev.Source, ev.Path), scoped(ev.TargetSource, ev.TargetPath)
-		if ev.Metadata != nil && ev.Metadata.Overwrite != nil && *ev.Metadata.Overwrite {
-			switch ev.Action {
-			case auditdb.ActionFilePurge:
-				continue // only the historical payload disappeared
-			case auditdb.ActionFileRestore:
-				from = "" // only the restored destination was written
+		if ev.Action == auditdb.ActionFileRestore {
+			backup := ev.Metadata != nil && ev.Metadata.Overwrite != nil && *ev.Metadata.Overwrite
+			// Compare the original audit paths even when the destination is outside this root.
+			if backup || (ev.TargetPath != "" && ev.TargetPath != ev.Path) {
+				from = ""
 			}
 		}
 		if from == "" && to == "" {
@@ -309,7 +310,7 @@ func fileChangesHandler(w http.ResponseWriter, r *http.Request, d *requestContex
 		// Keep the original field for older clients. A trash object ID is never
 		// evidence that the consumer itself performed this change.
 		switch ev.Action {
-		case auditdb.ActionFileTrash, auditdb.ActionFileRestore, auditdb.ActionFilePurge:
+		case auditdb.ActionFileTrash, auditdb.ActionFileRestore:
 			change.TrashID = ev.OperationID
 		}
 		changes = append(changes, change)

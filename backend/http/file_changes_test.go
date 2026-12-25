@@ -54,8 +54,8 @@ func TestChangeFeedTracksRecycleRestorePurgeAndRestrictsReaders(t *testing.T) {
 		t.Fatal(status)
 	}
 	status, body = callTrash(t, admin, fileChangesHandler, http.MethodGet, "/api/changes?source=source1&root=/public&after=0", "", nil)
-	if status != 200 || !strings.Contains(body, "file.purge") {
-		t.Fatalf("%d %s", status, body)
+	if status != 200 || strings.Contains(body, "file.purge") || !strings.Contains(body, "file.trash") {
+		t.Fatalf("only the original recycle changed the live path: %d %s", status, body)
 	}
 	prev, global := config.Auth, settings.Config.Auth
 	t.Cleanup(func() { config.Auth = prev; settings.Config.Auth = global })
@@ -75,7 +75,7 @@ func TestChangeFeedTracksRecycleRestorePurgeAndRestrictsReaders(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer "+token)
 		w := httptest.NewRecorder()
 		withAdmin(auditQueryHandler)(w, req)
-		if w.Code != tc.status || (w.Code == 200 && !strings.Contains(w.Body.String(), "sample.txt")) {
+		if w.Code != tc.status || (w.Code == 200 && (!strings.Contains(w.Body.String(), "sample.txt") || !strings.Contains(w.Body.String(), "file.purge"))) {
 			t.Fatalf("audit permission/filter %d, expected %d", w.Code, tc.status)
 		}
 	}
@@ -390,8 +390,9 @@ func TestChangeFeedVisibilityTracksScopeAndDoesNotExposeExcludedDirectories(t *t
 }
 
 func TestBackupActivityDoesNotReportRemovalOfTheCurrentPath(t *testing.T) {
-	for _, action := range []string{"manual", "retention", "restore"} {
-		t.Run(action, func(t *testing.T) {
+	for _, scenario := range []string{"manual", "retention", "restore", "recycle-retention", "recycle-restore"} {
+		t.Run(scenario, func(t *testing.T) {
+			action, recycled := strings.CutPrefix(scenario, "recycle-")
 			root, user, id := createTrashFixture(t)
 			user.Permissions.Admin = true
 			name := "public/sample.txt"
@@ -399,9 +400,13 @@ func TestBackupActivityDoesNotReportRemovalOfTheCurrentPath(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			before, err := os.Stat(filepath.Join(root, name))
-			if err == nil {
-				err = s.PreserveReplacement(trash.Item{OperationID: id, Source: "source1", OriginalPath: name, Actor: user.Username, ActorID: user.ID}, before)
+			entry := trash.Item{OperationID: id, Source: "source1", OriginalPath: name, Actor: user.Username, ActorID: user.ID}
+			if recycled {
+				_, err = s.Trash(entry)
+			} else if before, statErr := os.Stat(filepath.Join(root, name)); statErr != nil {
+				err = statErr
+			} else {
+				err = s.PreserveReplacement(entry, before)
 			}
 			if err == nil {
 				_, err = s.SetRetentionPolicy(true, 1, time.Now())

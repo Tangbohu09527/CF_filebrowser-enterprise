@@ -78,10 +78,10 @@ below it. Unrelated roots and similarly named folders are unaffected. Old links
 remain revoked on partial failure or restore. A replay only reads the original
 receipt. An ordinary enterprise folder named Originals is not a WeChat source.
 
-The material change feed omits hidden path components and purged replacement
-backups. A restored backup reports only the actual target. The full audit retains
-the original path, recycle ID and action. The overwrite flag on a restore or
-purge identifies a replacement backup from the journal.
+The material change feed omits hidden path components and all purges.
+An alternate-path restore or restored backup reports only the actual target.
+The full audit retains the original path, recycle ID and action. The overwrite
+flag on a restore or purge identifies a replacement backup from the journal.
 
 The Web default is the restorable file list. Listing enumerates journal IDs
 and checks current access. Reuse of bounded decoded metadata requires the same
