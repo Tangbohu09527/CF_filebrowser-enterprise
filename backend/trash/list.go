@@ -19,6 +19,22 @@ var listCache = struct {
 	rows map[listKey]listedRecord
 }{rows: make(map[listKey]listedRecord)}
 
+// IsUnwrittenRecord recognizes an interrupted first save while listing IDs.
+// Never hide a payload, an unreadable record or unexpected contents.
+func (s *Store) IsUnwrittenRecord(id string, loadErr error) bool {
+	if !os.IsNotExist(loadErr) || !ValidID(id) {
+		return false
+	}
+	dir, err := s.root.Open(recordDir(id))
+	if err != nil {
+		return false
+	}
+	defer dir.Close()
+	entries, err := dir.ReadDir(-1)
+	return err == nil && (len(entries) == 0 ||
+		len(entries) == 1 && entries[0].Name() == "record.next" && entries[0].Type().IsRegular())
+}
+
 // ListEntry is for IDs returned by this open Store's IDs call. Check the
 // physical record before reuse and return a detached copy for scope trimming.
 func (s *Store) ListEntry(id string) (*Item, error) {

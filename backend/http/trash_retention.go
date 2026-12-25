@@ -98,6 +98,9 @@ func trashPurgePreviewHandler(w http.ResponseWriter, r *http.Request, d *request
 	for _, id := range ids {
 		item, err := s.Peek(id)
 		if err != nil {
+			if s.IsUnwrittenRecord(id, err) {
+				continue
+			}
 			return trashStatus(err)
 		}
 		if trashAuthorizeItem(d.user, idx, scope, item) != nil || item.State != "trashed" {

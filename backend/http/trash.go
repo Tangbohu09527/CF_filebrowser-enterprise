@@ -445,6 +445,9 @@ func renderTrashList(w http.ResponseWriter, r *http.Request, user *users.User, i
 	for _, id := range ids {
 		item, loadErr := s.ListEntry(id)
 		if loadErr != nil {
+			if s.IsUnwrittenRecord(id, loadErr) {
+				continue
+			}
 			return trashStatus(loadErr)
 		}
 		if trashAuthorizeItem(user, idx, scope, item) != nil {
