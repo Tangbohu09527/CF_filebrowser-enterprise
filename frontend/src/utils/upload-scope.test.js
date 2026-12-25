@@ -12,7 +12,7 @@ vi.mock('@/notify', () => ({ notify: { showError: vi.fn() } }));
 vi.mock('@/store/eventBus', () => ({ eventBus: { emit: vi.fn() } }));
 vi.mock('@/components/LoadingSpinner.vue', () => ({ default: {} }));
 import { resourcesApi } from '@/api';
-import { state } from '@/store';
+import { mutations, state } from '@/store';
 import { getters } from '@/store/getters';
 import { uploadManager as manager } from './upload';
 import Rename from '@/components/prompts/Rename.vue';
@@ -137,6 +137,53 @@ describe('folder ordering and final chunk acknowledgement', () => {
     await vi.waitFor(() => expect(manager.activeUploads).toBe(0));
     expect(manager.queue.map(job => job.status)).toEqual(['completed', 'completed']);
     expect(resourcesApi.post).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['cancel', 'clear'])('releases pause after %s removes the last waiting child', async action => {
+    let release;
+    resourcesApi.post.mockResolvedValue('').mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    await manager.add('/', [item('pack/a.png')]);
+    manager.resumeAll();
+    await manager.pauseAll();
+    release('');
+    await vi.waitFor(() => expect(manager.activeUploads).toBe(0));
+    expect(manager.queue.map(job => job.status)).toEqual(['completed', 'paused']);
+    if (action === 'cancel') {
+      await manager.cancel(manager.queue[1].id);
+    } else {
+      state.user.fileLoading.clearAll = true;
+      try { manager.clearCompleted(); } finally { delete state.user.fileLoading.clearAll; }
+    }
+    expect(manager.isOverallPaused).toBe(false);
+    expect(mutations.setIsUploading).toHaveBeenLastCalledWith(false);
+    await manager.add('/', [item('next.png')]);
+    await vi.waitFor(() => expect(manager.queue.at(-1).status).toBe('completed'));
+    expect(resourcesApi.post.mock.calls.map(call => call[1])).toEqual(['/pack/', '/next.png']);
+  });
+
+  it('keeps other jobs paused until the last cancellation is confirmed', async () => {
+    await manager.add('/', [item('a.png'), item('b.png')]);
+    const [a, b] = manager.queue;
+    a.status = b.status = 'paused';
+    b.uploadId = 'session-b';
+    await manager.cancel(a.id);
+    expect(manager.isOverallPaused).toBe(true);
+    expect(resourcesApi.post).not.toHaveBeenCalled();
+    resourcesApi.manageUploadSession.mockResolvedValueOnce({ state: 'cancelled' });
+    await manager.cancel(b.id);
+    expect(manager.queue).toHaveLength(0);
+    expect(manager.isOverallPaused).toBe(false);
+  });
+
+  it('does not start a queued sibling when the paused upload is cancelled', async () => {
+    resourcesApi.post.mockResolvedValueOnce('');
+    await manager.add('/', [item('first.png'), item('waiting.png')]);
+    manager.queue[0].status = 'paused';
+    await manager.cancel(manager.queue[0].id);
+    expect(resourcesApi.post).not.toHaveBeenCalled();
+    expect(manager.queue[0].status).toBe('paused');
+    manager.resumeAll();
+    await vi.waitFor(() => expect(manager.queue[0].status).toBe('completed'));
   });
 
   it('cancels only the blocked branch of this selection', async () => {

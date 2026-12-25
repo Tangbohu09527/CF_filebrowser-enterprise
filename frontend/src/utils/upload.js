@@ -452,6 +452,7 @@ class UploadManager {
         const result = await this.requestUploadSession(upload, "cancel");
         if (result.state === "completed") {
           this.markCompleted(upload);
+          this.processAfterRemoval();
           return;
         }
         if (result.state !== "cancelled" && result.state !== "failed") {
@@ -466,6 +467,17 @@ class UploadManager {
       upload.xhr?.abort();
     }
     this.removeJob(upload);
+    this.processAfterRemoval();
+  }
+
+  processAfterRemoval() {
+    if (this.isOverallPaused) {
+      // Keep waiting siblings resumable. A completed folder cannot resume a queue.
+      for (const job of this.queue) {
+        if (job.status === "pending") job.status = "paused";
+      }
+      this.isOverallPaused = this.queue.some(job => job.status === "paused");
+    }
     this.processQueue();
   }
 
@@ -510,6 +522,7 @@ class UploadManager {
         }
       }
     }
+    if (this.isOverallPaused) this.processAfterRemoval();
     // If we had completed uploads and the queue is now empty, trigger reload
     if (hadCompleted && this.queue.length === 0) {
       mutations.setReload(true);
