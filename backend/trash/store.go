@@ -39,6 +39,7 @@ type Item struct {
 	OriginalPath       string     `json:"path"`
 	Name               string     `json:"name"`
 	Size               int64      `json:"size"`
+	Replacement        bool       `json:"replacement,omitempty"`
 	SHA256             string     `json:"sha256"`
 	ActorID            uint       `json:"actor_id"`
 	Actor              string     `json:"actor"`
@@ -67,6 +68,7 @@ type Store struct {
 	unlock func()
 	// Hooks are deliberately private and used by package tests to inject faults.
 	beforeSave func(*Item) error
+	hashFile   func(*os.Root, string) (string, os.FileInfo, error)
 	move       func(*os.Root, string, string) error
 }
 
@@ -108,7 +110,7 @@ func Open(sourcePath string) (*Store, error) {
 		return nil, ErrInvalid
 	}
 	mu.Lock()
-	return &Store{root: root, key: sourcePath, unlock: mu.Unlock, move: moveNoReplace}, nil
+	return &Store{root: root, key: sourcePath, unlock: mu.Unlock, move: moveNoReplace, hashFile: safefile.Checksum}, nil
 }
 
 func (s *Store) Close() error { defer s.unlock(); return s.root.Close() }
@@ -265,7 +267,7 @@ func (s *Store) load(id string) (*Item, error) {
 func (s *Store) Peek(id string) (*Item, error) { return s.load(id) }
 
 func (s *Store) checksum(filename string) (string, os.FileInfo, error) {
-	digest, info, err := safefile.Checksum(s.root, filename)
+	digest, info, err := s.hashFile(s.root, filename)
 	switch {
 	case errors.Is(err, safefile.ErrInvalid):
 		err = ErrInvalid
@@ -312,7 +314,7 @@ func (s *Store) Get(id string) (*Item, error) {
 	oldInfo, oldErr := s.root.Lstat(oldPath)
 	newInfo, newErr := s.root.Lstat(newPath)
 	switch {
-	case os.IsNotExist(oldErr) && newErr == nil && s.matches(newPath, item):
+	case (os.IsNotExist(oldErr) || item.Replacement && item.State == "pending_trash") && newErr == nil && s.matches(newPath, item):
 		item.State, item.ErrorCode = completedState, ""
 	case oldErr == nil && os.IsNotExist(newErr) && s.matches(oldPath, item):
 		item.State, item.ErrorCode = unchangedState, "not_moved"
@@ -333,12 +335,34 @@ func (s *Store) Trash(item Item) (*Item, error) { return s.TrashExpected(item, "
 
 // TrashExpected binds the previewed file to the durable operation, including retries.
 func (s *Store) TrashExpected(item Item, expected string) (*Item, error) {
+	item.Replacement = false
+	return s.record(item, expected, nil)
+}
+
+// PreserveReplacement saves a verified independent copy before a confirmed
+// replacement. Unlike Trash it never removes the live file or grants Delete.
+func (s *Store) PreserveReplacement(item Item, before os.FileInfo) error {
+	if before == nil || !safefile.SameSnapshot(s.root, item.OriginalPath, before) {
+		return safefile.ErrChanged
+	}
+	item.Replacement = true
+	saved, err := s.record(item, "", nil)
+	if err != nil {
+		return err
+	}
+	if saved.State != "trashed" {
+		return ErrUncertain
+	}
+	return nil
+}
+
+func (s *Store) record(item Item, expected string, verified os.FileInfo) (*Item, error) {
 	if !ValidID(item.OperationID) || !validFile(item.OriginalPath) {
 		return nil, ErrInvalid
 	}
 	existing, err := s.Get(item.OperationID)
 	if err == nil {
-		if (expected != "" && expected != existing.SHA256) || existing.OriginalPath != item.OriginalPath || existing.ActorID != item.ActorID || existing.Actor != item.Actor || existing.Source != item.Source {
+		if item.Replacement || (expected != "" && expected != existing.SHA256) || existing.OriginalPath != item.OriginalPath || existing.ActorID != item.ActorID || existing.Actor != item.Actor || existing.Source != item.Source {
 			return nil, ErrConflict
 		}
 		return existing, nil
@@ -346,9 +370,14 @@ func (s *Store) TrashExpected(item Item, expected string) (*Item, error) {
 	if !os.IsNotExist(err) {
 		return nil, err
 	}
-	checksum, info, err := s.checksum(item.OriginalPath)
-	if err != nil {
-		return nil, err
+	checksum, info := expected, verified
+	if verified == nil {
+		checksum, info, err = s.checksum(item.OriginalPath)
+		if err != nil {
+			return nil, err
+		}
+	} else if expected == "" || !safefile.SameSnapshot(s.root, item.OriginalPath, verified) {
+		return nil, ErrConflict
 	}
 	if expected != "" && expected != checksum {
 		return nil, ErrConflict
@@ -370,7 +399,12 @@ func (s *Store) TrashExpected(item Item, expected string) (*Item, error) {
 	if expected != "" && !safefile.SameSnapshot(s.root, item.OriginalPath, info) {
 		return s.requireReconciliation(&item, "source_changed")
 	}
-	if err = s.move(s.root, item.OriginalPath, contentPath(item.OperationID)); err != nil {
+	if item.Replacement {
+		err = s.copyReplacement(&item, info)
+	} else {
+		err = s.move(s.root, item.OriginalPath, contentPath(item.OperationID))
+	}
+	if err != nil {
 		// An interrupted portable unlink may already have linked the data. Leave
 		// intent pending for Get to distinguish it from a definite pre-move error.
 		if _, statErr := s.root.Lstat(contentPath(item.OperationID)); statErr == nil {
@@ -385,7 +419,7 @@ func (s *Store) TrashExpected(item Item, expected string) (*Item, error) {
 	if err = s.syncMove(item.OriginalPath, contentPath(item.OperationID)); err != nil {
 		return nil, ErrUncertain
 	}
-	if !safefile.SameSnapshot(s.root, contentPath(item.OperationID), info) {
+	if !item.Replacement && !safefile.SameSnapshot(s.root, contentPath(item.OperationID), info) {
 		return s.requireReconciliation(&item, "source_changed")
 	}
 	item.State = "trashed"
@@ -393,6 +427,20 @@ func (s *Store) TrashExpected(item Item, expected string) (*Item, error) {
 		return nil, ErrUncertain
 	}
 	return &item, nil
+}
+
+func (s *Store) copyReplacement(item *Item, info os.FileInfo) error {
+	src, err := s.root.Open(item.OriginalPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	return safefile.Publish(s.root, contentPath(item.OperationID), src, item.SHA256, info.Mode().Perm(), func() error {
+		if !safefile.SameSnapshot(s.root, item.OriginalPath, info) {
+			return safefile.ErrChanged
+		}
+		return nil
+	})
 }
 
 func (s *Store) syncMove(oldPath, newPath string) error {
@@ -403,6 +451,13 @@ func (s *Store) syncMove(oldPath, newPath string) error {
 }
 
 func (s *Store) Restore(id, restoreID, destination string, actorID uint, actor string) (*Item, error) {
+	return s.RestoreWithParents(id, restoreID, destination, actorID, actor, nil)
+}
+
+// RestoreWithParents creates only explicitly authorized missing parents. Old
+// clients retain the requirement for an existing directory. Never recreate a
+// parent on a replay, a changed payload, or a conflicting restore ID.
+func (s *Store) RestoreWithParents(id, restoreID, destination string, actorID uint, actor string, allowParent func(string) bool) (*Item, error) {
 	if !ValidID(restoreID) || !validFile(destination) {
 		return nil, ErrInvalid
 	}
@@ -434,15 +489,20 @@ func (s *Store) Restore(id, restoreID, destination string, actorID uint, actor s
 	} else if !os.IsNotExist(err) {
 		return s.rejectRestore(item, "target_unavailable", err)
 	}
+	payloadHash, payloadInfo, checksumErr := s.checksum(contentPath(id))
+	if checksumErr != nil || payloadInfo.Size() != item.Size || payloadHash != item.SHA256 {
+		return s.requireReconciliation(item, "integrity_conflict")
+	}
+	if allowParent != nil {
+		if err = s.ensureParents(destination, allowParent); err != nil {
+			return s.rejectRestore(item, "invalid_destination", err)
+		}
+	}
 	parent, _, err := safeParent(s.root, destination)
 	if err != nil {
 		return s.rejectRestore(item, "invalid_destination", err)
 	}
 	parent.Close()
-	payloadHash, payloadInfo, checksumErr := s.checksum(contentPath(id))
-	if checksumErr != nil || payloadInfo.Size() != item.Size || payloadHash != item.SHA256 {
-		return s.requireReconciliation(item, "integrity_conflict")
-	}
 	item.State = "pending_restore"
 	if err = s.save(item); err != nil {
 		return nil, ErrUncertain

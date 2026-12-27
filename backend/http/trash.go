@@ -22,6 +22,9 @@ import (
 
 func registerTrashRoutes(api *http.ServeMux) {
 	api.HandleFunc("POST /trash", withUser(auditRejected("file.trash", trashPostHandler)))
+	api.HandleFunc("GET /trash/directories/preview", withUser(directoryTrashPreview))
+	api.HandleFunc("GET /trash/directories/{id}", withUser(directoryTrashGet))
+	api.HandleFunc("POST /trash/directories", withUser(auditRejected("file.trash", directoryTrashPost)))
 	api.HandleFunc("GET /trash", withUser(trashListHandler))
 	api.HandleFunc("GET /trash/{id}", withUser(trashGetHandler))
 	api.HandleFunc("POST /trash/{id}/restore", withUser(auditRejected("file.restore", trashRestoreHandler)))
@@ -35,6 +38,7 @@ type trashRequest struct {
 	Path               string `json:"path"`
 	OperationID        string `json:"operation_id"`
 	RestoreOperationID string `json:"restore_operation_id"`
+	CreateParents      bool   `json:"create_parents,omitempty"`
 }
 
 type trashItemResponse struct {
@@ -55,7 +59,8 @@ type trashListResponse struct {
 
 type trashListItem struct {
 	trash.Item
-	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	OriginalOnly bool       `json:"original_only,omitempty"`
+	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
 }
 
 func decodeTrashRequest(w http.ResponseWriter, r *http.Request) (trashRequest, error) {
@@ -116,7 +121,7 @@ func fileSourceScope(user *users.User, source string, mutate bool) (*indexing.In
 	if err != nil || scope == "" {
 		return nil, "", os.ErrPermission
 	}
-	if mutate && idx.Config.ReadOnly {
+	if idx.Config.Disabled || (mutate && idx.Config.ReadOnly) {
 		return nil, "", os.ErrPermission
 	}
 	clean, err := sanitizeAuthenticatedReadPath(scope)
@@ -197,7 +202,7 @@ func renderTrashItem(w http.ResponseWriter, r *http.Request, user *users.User, i
 // @Router /api/trash [post]
 func trashPostHandler(w http.ResponseWriter, r *http.Request, d *requestContext) (int, error) {
 	request, err := decodeTrashRequest(w, r)
-	if err != nil || !trash.ValidID(request.OperationID) {
+	if err != nil || !trash.ValidID(request.OperationID) || request.CreateParents {
 		return http.StatusBadRequest, trash.ErrInvalid
 	}
 	idx, scope, err := recycleScope(d, request.Source, true)
@@ -310,14 +315,14 @@ func trashRestoreHandler(w http.ResponseWriter, r *http.Request, d *requestConte
 	if err != nil {
 		return trashStatus(err)
 	}
-	if !d.user.Permissions.Create {
+	if d.share != nil || d.organize || !d.user.Permissions.Create {
 		return http.StatusForbidden, os.ErrPermission
 	}
 	destination, err := trashRelativePath(idx, scope, request.Path, d.user)
 	if err != nil {
 		return trashStatus(err)
 	}
-	// The target must have an existing, authorized directory. No mkdir or overwrite.
+	// Recheck the parent even when the caller asks to rebuild missing folders.
 	parent := path.Dir(destination)
 	if !store.Access.PermittedFresh(idx.Path, "/"+parent, d.user.Username) {
 		return http.StatusForbidden, os.ErrPermission
@@ -334,9 +339,20 @@ func trashRestoreHandler(w http.ResponseWriter, r *http.Request, d *requestConte
 	if err = trashAuthorizeItem(d.user, idx, scope, item); err != nil {
 		return trashStatus(err)
 	}
-	err = auditMutation(d, "file.restore", item.Source, item.OriginalPath, item.Source, destination, item.OperationID, func() error {
+	originalOnly := managedArchive(idx) || protectedTree(item.OriginalPath)
+	if (originalOnly || protectedTree(destination)) && (item.OriginalPath != destination || request.CreateParents) {
+		return http.StatusForbidden, os.ErrPermission
+	}
+	var allowParent func(string) bool
+	if request.CreateParents {
+		allowParent = func(name string) bool {
+			return trashWithin(scope, name) && !protectedTree(name) && !idx.Config.ReadOnly && !idx.Config.Disabled &&
+				store.Access.PermittedFresh(idx.Path, "/"+name, d.user.Username)
+		}
+	}
+	err = auditRecycleChange(d, item, destination, func() error {
 		var e error
-		item, e = s.Restore(item.OperationID, request.RestoreOperationID, destination, d.user.ID, d.user.Username)
+		item, e = s.RestoreWithParents(item.OperationID, request.RestoreOperationID, destination, d.user.ID, d.user.Username, allowParent)
 		return e
 	})
 	if err != nil {
@@ -358,6 +374,7 @@ func trashRestoreHandler(w http.ResponseWriter, r *http.Request, d *requestConte
 // @Param limit query int false "Page size, 1 to 200, default 50"
 // @Success 200 {object} trashListResponse
 // @Failure 403 {object} HttpResponse
+// @Param state query string false "trashed, restored, issues or omit for all non-purged records"
 // @Router /api/trash [get]
 func trashListHandler(w http.ResponseWriter, r *http.Request, d *requestContext) (int, error) {
 	if d.user == nil || !d.user.Permissions.Browse {
@@ -376,7 +393,12 @@ func trashListHandler(w http.ResponseWriter, r *http.Request, d *requestContext)
 	if order != "" && order != "size" {
 		return http.StatusBadRequest, trash.ErrInvalid
 	}
-	return renderTrashList(w, r, d.user, idx, scope, query, order, limit, offset)
+	switch r.URL.Query().Get("state") {
+	case "", "trashed", "restored", "issues":
+		return renderTrashList(w, r, d.user, idx, scope, query, order, limit, offset)
+	default:
+		return http.StatusBadRequest, trash.ErrInvalid
+	}
 }
 
 func trashPage(r *http.Request) (limit, offset int, err error) {
@@ -419,32 +441,48 @@ func renderTrashList(w http.ResponseWriter, r *http.Request, user *users.User, i
 		result.NextCleanupAt = &next
 	}
 	items := []trashListItem{}
+	state := r.URL.Query().Get("state")
 	for _, id := range ids {
-		item, loadErr := s.Peek(id)
+		item, loadErr := s.ListEntry(id)
 		if loadErr != nil {
+			if s.IsUnwrittenRecord(id, loadErr) {
+				continue
+			}
 			return trashStatus(loadErr)
 		}
 		if trashAuthorizeItem(user, idx, scope, item) != nil {
 			continue
 		}
-		item, loadErr = s.Get(id)
-		if loadErr != nil {
-			return trashStatus(loadErr)
+		if strings.HasPrefix(item.State, "pending_") {
+			item, loadErr = s.Get(id)
+			if loadErr != nil {
+				return trashStatus(loadErr)
+			}
 		}
 		if item.State == "purged" {
 			continue
 		}
-		occupied, loadErr := s.OccupiedBytes(item)
-		if loadErr != nil {
-			return trashStatus(loadErr)
+		var occupied int64
+		if item.State != "restored" && item.State != "failed" {
+			occupied, loadErr = s.OccupiedBytes(item)
+			if loadErr != nil {
+				return trashStatus(loadErr)
+			}
 		}
 		result.UsageBytes += occupied
 		deadline := policy.Deadline(item)
 		if deadline != nil && result.NextCleanupAt != nil && !deadline.After(*result.NextCleanupAt) {
 			result.DueBytes += occupied
 		}
+		if state == "issues" {
+			if item.State == "restored" || item.State == "trashed" {
+				continue
+			}
+		} else if state != "" && item.State != state {
+			continue
+		}
 		if query == "" || strings.Contains(strings.ToLower(item.OriginalPath+" "+item.OperationID), query) {
-			items = append(items, trashListItem{Item: trashClientItem(item, scope, idx, user), ExpiresAt: deadline})
+			items = append(items, trashListItem{Item: trashClientItem(item, scope, idx, user), ExpiresAt: deadline, OriginalOnly: managedArchive(idx) || protectedTree(item.OriginalPath)})
 		}
 	}
 	sort.Slice(items, func(i, j int) bool {

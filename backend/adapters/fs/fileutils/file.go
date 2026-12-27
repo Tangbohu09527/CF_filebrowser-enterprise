@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"syscall"
 
+	"github.com/gtsteffaniak/filebrowser/backend/common/safefile"
 	"github.com/gtsteffaniak/filebrowser/backend/common/utils"
 
 	"github.com/gtsteffaniak/go-logger/logger"
@@ -100,7 +101,7 @@ func moveFileWithOps(src, dst string, ops moveFileOps) error {
 	}
 
 	if err := ops.removeAll(src); err != nil {
-		return err
+		return errors.Join(safefile.ErrUncertain, err)
 	}
 
 	return nil

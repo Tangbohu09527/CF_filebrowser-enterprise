@@ -22,10 +22,6 @@
             <ToggleSwitch class="item" v-model="localuser.showSelectMultiple" @change="updateSettings"
               :name="$t('profileSettings.showSelectMultiple')"
               :description="$t('profileSettings.showSelectMultipleDescription')" />
-            <ToggleSwitch class="item" v-model="localuser.deleteAfterArchive" @change="updateSettings"
-              :name="$t('profileSettings.deleteAfterArchive')"
-              :description="$t('profileSettings.deleteAfterArchiveDescription')"
-            />
             <ToggleSwitch class="item" v-model="localuser.showCopyPath" @change="updateSettings"
               :name="$t('profileSettings.showCopyPath')"
               :description="$t('profileSettings.showCopyPathDescription')" />
@@ -400,7 +396,6 @@ export default {
           "disableOnlyOfficeExt",
           "hideFileExt",
           "deleteWithoutConfirming",
-          "deleteAfterArchive",
           "preview",
           "disableQuickToggles",
           "disableSearchOptions",

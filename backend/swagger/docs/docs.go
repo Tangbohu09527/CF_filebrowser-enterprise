@@ -553,7 +553,7 @@ const docTemplate = `{
         },
         "/api/auth/logout": {
             "post": {
-                "description": "Returns a logout URL for the frontend to redirect to.",
+                "description": "Revoke this web session and all of its renewals, clear the browser cookie, and return a logout URL.",
                 "produces": [
                     "application/json"
                 ],
@@ -572,6 +572,15 @@ const docTemplate = `{
                 "responses": {
                     "200": {
                         "description": "{\"logoutUrl\": \"http://...\"}",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "503": {
+                        "description": "Logout could not be confirmed",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -772,12 +781,9 @@ const docTemplate = `{
         },
         "/api/auth/renew": {
             "post": {
-                "description": "Refresh the authentication token for a logged-in user.",
-                "consumes": [
-                    "application/json"
-                ],
+                "description": "Renew a live browser session after user activity. Dedicated API tokens cannot be renewed here.",
                 "produces": [
-                    "application/json"
+                    "text/plain"
                 ],
                 "tags": [
                     "Auth"
@@ -799,8 +805,8 @@ const docTemplate = `{
                             }
                         }
                     },
-                    "500": {
-                        "description": "Internal server error",
+                    "403": {
+                        "description": "Browser session required",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -2012,7 +2018,7 @@ const docTemplate = `{
                 }
             },
             "patch": {
-                "description": "Performs move, copy, or rename operations on multiple resources. All operations are performed atomically.",
+                "description": "Performs move, copy, or rename operations on multiple resources. Every item is reported independently. Conflicting directories are never merged.",
                 "consumes": [
                     "application/json"
                 ],
@@ -2074,8 +2080,20 @@ const docTemplate = `{
                             }
                         }
                     },
+                    "409": {
+                        "description": "Name conflict",
+                        "schema": {
+                            "$ref": "#/definitions/http.MoveCopyResponse"
+                        }
+                    },
                     "500": {
                         "description": "All operations failed",
+                        "schema": {
+                            "$ref": "#/definitions/http.MoveCopyResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Check the result before retrying",
                         "schema": {
                             "$ref": "#/definitions/http.MoveCopyResponse"
                         }
@@ -2085,7 +2103,7 @@ const docTemplate = `{
         },
         "/api/resources/archive": {
             "post": {
-                "description": "Creates a zip or tar.gz archive on the server from the given paths (files and/or directories). Server-side only; no archive bytes are returned. All items must be from the same source. Folders are walked recursively; access-denied paths are silently skipped. Requires create permission. Archive size is checked against server.maxArchiveSizeGB limit if configured.\n\n**Request body parameters:**\n- **fromSource** (string, required): Source name where the paths to archive live. Example: ` + "`" + `\"default\"` + "`" + `\n- **toSource** (string, optional): Source name where the archive file will be written. Defaults to fromSource if omitted. Example: ` + "`" + `\"backups\"` + "`" + `\n- **paths** (array of strings, required): Paths of files or directories to add to the archive (relative to fromSource). Directories are walked; access-denied entries are skipped. Example: ` + "`" + `[\"/docs/file.txt\", \"/photos\"]` + "`" + `\n- **destination** (string, required): Full path where the archive file will be created (on toSource). Must end with .zip or .tar.gz (or format is inferred). Example: ` + "`" + `\"/backups/my-archive.zip\"` + "`" + `\n- **format** (string, optional): Archive format. One of: ` + "`" + `\"zip\"` + "`" + `, ` + "`" + `\"tar.gz\"` + "`" + `. Default inferred from destination extension. Example: ` + "`" + `\"zip\"` + "`" + `\n- **compression** (integer, optional): Gzip compression level for tar.gz only (0–9). 0 = default. Ignored for zip. Example: ` + "`" + `6` + "`" + `\n- **deleteAfter** (boolean, optional): If true, delete source files/directories after successful creation. Requires delete permission. Example: ` + "`" + `true` + "`" + `",
+                "description": "Creates a zip or tar.gz archive on the server from the given paths (files and/or directories). Server-side only; no archive bytes are returned. All items must be from the same source. A denied member cancels the write. Existing files cannot be replaced. Requires create permission. Archive size is checked against server.maxArchiveSizeGB limit if configured.\n\n**Request body parameters:**\n- **fromSource** (string, required): Source name where the paths to archive live. Example: ` + "`" + `\"default\"` + "`" + `\n- **toSource** (string, optional): Source name where the archive file will be written. Defaults to fromSource if omitted. Example: ` + "`" + `\"backups\"` + "`" + `\n- **paths** (array of strings, required): Paths of files or directories to add to the archive (relative to fromSource). Directories are walked recursively. Example: ` + "`" + `[\"/docs/file.txt\", \"/photos\"]` + "`" + `\n- **destination** (string, required): Full path where the archive file will be created (on toSource). Must end with .zip or .tar.gz (or format is inferred). Example: ` + "`" + `\"/backups/my-archive.zip\"` + "`" + `\n- **format** (string, optional): Archive format. One of: ` + "`" + `\"zip\"` + "`" + `, ` + "`" + `\"tar.gz\"` + "`" + `. Default inferred from destination extension. Example: ` + "`" + `\"zip\"` + "`" + `\n- **compression** (integer, optional): Gzip compression level for tar.gz only (0–9). 0 = default. Ignored for zip. Example: ` + "`" + `6` + "`" + `\n- **deleteAfter** (boolean, optional): Must be false. Recycle originals separately after verifying the output.",
                 "consumes": [
                     "application/json"
                 ],
@@ -2144,6 +2162,15 @@ const docTemplate = `{
                             }
                         }
                     },
+                    "409": {
+                        "description": "Target name already in use",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
                     "413": {
                         "description": "Request Entity Too Large (archive size exceeds maxArchiveSizeGB limit)",
                         "schema": {
@@ -2155,6 +2182,15 @@ const docTemplate = `{
                     },
                     "500": {
                         "description": "Internal server error",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "503": {
+                        "description": "Check the destination before any further action",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -2552,7 +2588,7 @@ const docTemplate = `{
         },
         "/api/resources/unarchive": {
             "post": {
-                "description": "Extracts a zip or tar.gz archive on the server into the given destination directory. Server-side only; no extracted bytes are returned. Supports extracting to a different source via toSource. Requires create permission. Archive size is checked against server.maxArchiveSizeGB limit if configured.\n\n**Request body parameters:**\n- **fromSource** (string, required): Source name where the archive file lives. Example: ` + "`" + `\"default\"` + "`" + `\n- **toSource** (string, optional): Source name where contents will be extracted. Defaults to fromSource if omitted. Example: ` + "`" + `\"restored\"` + "`" + `\n- **path** (string, required): Path to the archive file (on fromSource). Must be .zip, .tar.gz, or .tgz. Example: ` + "`" + `\"/downloads/data.zip\"` + "`" + `\n- **destination** (string, required): Directory path (on toSource) to extract into. Example: ` + "`" + `\"/projects/imported\"` + "`" + `\n- **deleteAfter** (boolean, optional): If true, delete the archive file after successful extraction. Default: false. Example: ` + "`" + `true` + "`" + `",
+                "description": "Extracts a zip or tar.gz archive on the server into the given destination directory. Server-side only; no extracted bytes are returned. Supports extracting to a different source via toSource. Requires create permission. Archive size is checked against server.maxArchiveSizeGB limit if configured.\n\n**Request body parameters:**\n- **fromSource** (string, required): Source name where the archive file lives. Example: ` + "`" + `\"default\"` + "`" + `\n- **toSource** (string, optional): Source name where contents will be extracted. Defaults to fromSource if omitted. Example: ` + "`" + `\"restored\"` + "`" + `\n- **path** (string, required): Path to the archive file (on fromSource). Must be .zip, .tar.gz, or .tgz. Example: ` + "`" + `\"/downloads/data.zip\"` + "`" + `\n- **destination** (string, required): Directory path (on toSource) to extract into. Example: ` + "`" + `\"/projects/imported\"` + "`" + `\n- **deleteAfter** (boolean, optional): Must be false. Recycle originals separately after verifying the output.",
                 "consumes": [
                     "application/json"
                 ],
@@ -2611,6 +2647,15 @@ const docTemplate = `{
                             }
                         }
                     },
+                    "409": {
+                        "description": "Target name already in use",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
                     "413": {
                         "description": "Request Entity Too Large (archive size exceeds maxArchiveSizeGB limit)",
                         "schema": {
@@ -2622,6 +2667,15 @@ const docTemplate = `{
                     },
                     "500": {
                         "description": "Internal server error",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "503": {
+                        "description": "Check the destination before any further action",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -3338,6 +3392,12 @@ const docTemplate = `{
                             "items": {
                                 "$ref": "#/definitions/indexing.SearchResult"
                             }
+                        },
+                        "headers": {
+                            "X-Search-Truncated": {
+                                "type": "string",
+                                "description": "true when more authorized matches exist"
+                            }
                         }
                     },
                     "400": {
@@ -3347,6 +3407,12 @@ const docTemplate = `{
                             "additionalProperties": {
                                 "type": "string"
                             }
+                        }
+                    },
+                    "503": {
+                        "description": "Index temporarily unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/http.HttpResponse"
                         }
                     }
                 }
@@ -3385,6 +3451,12 @@ const docTemplate = `{
                         "type": "integer",
                         "description": "Page size, 1 to 200, default 50",
                         "name": "limit",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "trashed, restored, issues or omit for all non-purged records",
+                        "name": "state",
                         "in": "query"
                     }
                 ],
@@ -3455,6 +3527,103 @@ const docTemplate = `{
                         "description": "Service Unavailable",
                         "schema": {
                             "$ref": "#/definitions/http.HttpResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/trash/directories": {
+            "post": {
+                "tags": [
+                    "Trash"
+                ],
+                "summary": "Recycle files from the confirmed snapshot and remove only empty directories",
+                "parameters": [
+                    {
+                        "description": "Confirmed preview",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/http.directoryTrashRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/trash.DirectoryReceipt"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/http.HttpResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/trash/directories/preview": {
+            "get": {
+                "tags": [
+                    "Trash"
+                ],
+                "summary": "Inspect a directory before recycling its files",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Source",
+                        "name": "source",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Directory",
+                        "name": "path",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/trash.DirectoryPreview"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/trash/directories/{id}": {
+            "get": {
+                "tags": [
+                    "Trash"
+                ],
+                "summary": "Check the outcome of a directory recycle without retrying it",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Source",
+                        "name": "source",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Operation ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/trash.DirectoryReceipt"
                         }
                     }
                 }
@@ -5189,10 +5358,22 @@ const docTemplate = `{
                         "$ref": "#/definitions/http.MoveCopyItem"
                     }
                 },
+                "failedIndexes": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
                 "succeeded": {
                     "type": "array",
                     "items": {
                         "$ref": "#/definitions/http.MoveCopyItem"
+                    }
+                },
+                "uncertainIndexes": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
                     }
                 }
             }
@@ -5256,6 +5437,10 @@ const docTemplate = `{
                 },
                 "disableThumbnails": {
                     "type": "boolean"
+                },
+                "downloadSha256": {
+                    "description": "Only dedicated single-file links are pinned to an approved version.",
+                    "type": "string"
                 },
                 "downloadURL": {
                     "type": "string"
@@ -5388,7 +5573,7 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "deleteAfter": {
-                    "description": "If true, delete the source files/directories after successful archive creation (optional; requires delete permission). Example: true",
+                    "description": "Deprecated. Only false is accepted. Example: false",
                     "type": "boolean"
                 },
                 "destination": {
@@ -5404,7 +5589,7 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "paths": {
-                    "description": "Paths of files or directories to add; directories are walked; access-denied entries skipped (required). Example: [\"/docs/file.txt\", \"/photos\"]",
+                    "description": "Paths of files or directories to add; directories are walked recursively (required). Example: [\"/docs/file.txt\", \"/photos\"]",
                     "type": "array",
                     "items": {
                         "type": "string"
@@ -5412,6 +5597,23 @@ const docTemplate = `{
                 },
                 "toSource": {
                     "description": "Source name where the archive file will be written (optional; default: fromSource). Example: \"backups\"",
+                    "type": "string"
+                }
+            }
+        },
+        "http.directoryTrashRequest": {
+            "type": "object",
+            "properties": {
+                "operation_id": {
+                    "type": "string"
+                },
+                "path": {
+                    "type": "string"
+                },
+                "snapshot": {
+                    "type": "string"
+                },
+                "source": {
                     "type": "string"
                 }
             }
@@ -5549,6 +5751,9 @@ const docTemplate = `{
                 "purged_at": {
                     "type": "string"
                 },
+                "replacement": {
+                    "type": "boolean"
+                },
                 "restore_actor": {
                     "type": "string"
                 },
@@ -5605,6 +5810,9 @@ const docTemplate = `{
                 "operation_id": {
                     "type": "string"
                 },
+                "original_only": {
+                    "type": "boolean"
+                },
                 "path": {
                     "type": "string"
                 },
@@ -5619,6 +5827,9 @@ const docTemplate = `{
                 },
                 "purged_at": {
                     "type": "string"
+                },
+                "replacement": {
+                    "type": "boolean"
                 },
                 "restore_actor": {
                     "type": "string"
@@ -5757,6 +5968,9 @@ const docTemplate = `{
         "http.trashRequest": {
             "type": "object",
             "properties": {
+                "create_parents": {
+                    "type": "boolean"
+                },
                 "operation_id": {
                     "type": "string"
                 },
@@ -5789,7 +6003,7 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "deleteAfter": {
-                    "description": "If true, delete the archive file after successful extraction (optional; default: false). Example: true",
+                    "description": "Deprecated. Only false is accepted. Example: false",
                     "type": "boolean"
                 },
                 "destination": {
@@ -6140,7 +6354,7 @@ const docTemplate = `{
                     "$ref": "#/definitions/settings.LoginMethods"
                 },
                 "tokenExpirationHours": {
-                    "description": "time in hours each web UI session token is valid for. Default is 2 hours.",
+                    "description": "time in hours each web UI session token is valid for. Default is 168 hours (7 days).",
                     "type": "integer"
                 },
                 "totpSecret": {
@@ -7338,7 +7552,7 @@ const docTemplate = `{
                     "type": "boolean"
                 },
                 "deleteAfterArchive": {
-                    "description": "delete source files after successful creation/extraction of archives",
+                    "description": "legacy preference, ignored; archives and originals are always kept",
                     "type": "boolean"
                 },
                 "deleteWithoutConfirming": {
@@ -7900,6 +8114,10 @@ const docTemplate = `{
                 "disableThumbnails": {
                     "type": "boolean"
                 },
+                "downloadSha256": {
+                    "description": "Only dedicated single-file links are pinned to an approved version.",
+                    "type": "string"
+                },
                 "downloadURL": {
                     "type": "string"
                 },
@@ -8017,6 +8235,67 @@ const docTemplate = `{
                 }
             }
         },
+        "trash.DirectoryPreview": {
+            "type": "object",
+            "properties": {
+                "bytes": {
+                    "type": "integer"
+                },
+                "directories": {
+                    "type": "integer"
+                },
+                "files": {
+                    "type": "integer"
+                },
+                "snapshot": {
+                    "type": "string"
+                }
+            }
+        },
+        "trash.DirectoryReceipt": {
+            "type": "object",
+            "properties": {
+                "actor": {
+                    "type": "string"
+                },
+                "actor_id": {
+                    "type": "integer"
+                },
+                "bytes": {
+                    "type": "integer"
+                },
+                "directories": {
+                    "type": "integer"
+                },
+                "error_code": {
+                    "type": "string"
+                },
+                "files": {
+                    "type": "integer"
+                },
+                "moved": {
+                    "type": "integer"
+                },
+                "operation_id": {
+                    "type": "string"
+                },
+                "path": {
+                    "type": "string"
+                },
+                "removed": {
+                    "type": "integer"
+                },
+                "snapshot": {
+                    "type": "string"
+                },
+                "source": {
+                    "type": "string"
+                },
+                "state": {
+                    "type": "string"
+                }
+            }
+        },
         "trash.Item": {
             "type": "object",
             "properties": {
@@ -8052,6 +8331,9 @@ const docTemplate = `{
                 },
                 "purged_at": {
                     "type": "string"
+                },
+                "replacement": {
+                    "type": "boolean"
                 },
                 "restore_actor": {
                     "type": "string"
@@ -8219,6 +8501,10 @@ const docTemplate = `{
                     "description": "allow downloading files",
                     "type": "boolean"
                 },
+                "fileOrganize": {
+                    "description": "add or relocate one verified file, recycle only",
+                    "type": "boolean"
+                },
                 "modify": {
                     "description": "allow modifying files",
                     "type": "boolean"
@@ -8233,6 +8519,10 @@ const docTemplate = `{
                 },
                 "share": {
                     "description": "allow sharing files",
+                    "type": "boolean"
+                },
+                "shareDirect": {
+                    "description": "single-file, download-only link",
                     "type": "boolean"
                 }
             }
@@ -8374,7 +8664,7 @@ const docTemplate = `{
                     "type": "boolean"
                 },
                 "deleteAfterArchive": {
-                    "description": "delete source files after successful creation/extraction of archives",
+                    "description": "legacy preference, ignored; archives and originals are always kept",
                     "type": "boolean"
                 },
                 "deleteWithoutConfirming": {

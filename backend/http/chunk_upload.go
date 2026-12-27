@@ -25,7 +25,8 @@ import (
 
 const (
 	chunkUploadTempTTL         = 24 * time.Hour
-	chunkUploadTempMarker      = ".fbc-"
+	chunkUploadTempMarker      = ".fbc-" // legacy names contain the original basename
+	chunkUploadCompactMarker   = ".fb2-"
 	chunkUploadTempSuffix      = ".uploading.tmp"
 	chunkUploadSessionKeyBytes = 10
 	chunkUploadNonceBytes      = 10
@@ -77,8 +78,20 @@ func chunkUploadTargetKey(targetPath string) string {
 	return key
 }
 
+// Use the same identifier for the filename and target lock. A cleanup scan
+// can claim that lock after restart without storing or reversing the long name.
+func chunkUploadTargetID(targetPath string) string {
+	sum := sha256.Sum256([]byte(chunkUploadTargetKey(targetPath)))
+	return "." + hex.EncodeToString(sum[:16])
+}
+
+func compactUploadBinding(directory, id string) string {
+	// Authentication input only. No legacy physical path can contain NUL.
+	return filepath.Join(directory, id) + "\x00fb2"
+}
+
 func lockChunkUploadTarget(targetPath string) func() {
-	key := chunkUploadTargetKey(targetPath)
+	key := chunkUploadTargetID(targetPath)
 
 	chunkUploadTargetLocks.Lock()
 	targetLock := chunkUploadTargetLocks.entries[key]
@@ -97,8 +110,10 @@ func lockChunkUploadTarget(targetPath string) func() {
 
 // tryLockChunkUploadTarget reserves an idle target for stale-file cleanup.
 func tryLockChunkUploadTarget(targetPath string) (func(), bool) {
-	key := chunkUploadTargetKey(targetPath)
+	return tryLockChunkUploadID(chunkUploadTargetID(targetPath))
+}
 
+func tryLockChunkUploadID(key string) (func(), bool) {
 	chunkUploadTargetLocks.Lock()
 	if _, active := chunkUploadTargetLocks.entries[key]; active {
 		chunkUploadTargetLocks.Unlock()
@@ -189,7 +204,7 @@ func newChunkUploadTempToken(targetPath, sessionKey string) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(token), nil
 }
 
-func openChunkUploadFile(targetPath, sessionKey string, offset int64) (*os.File, string, bool, int, error) {
+func openChunkUploadFile(targetPath, sessionKey string, offset int64, tracked bool) (*os.File, string, bool, int, error) {
 	temps, err := chunkUploadTempsForTarget(targetPath)
 	if err != nil {
 		return nil, "", false, http.StatusInternalServerError, fmt.Errorf("could not inspect chunk upload state: %v", err)
@@ -199,17 +214,20 @@ func openChunkUploadFile(targetPath, sessionKey string, offset int64) (*os.File,
 	tempFilePath := ""
 	var outFile *os.File
 
-	if offset == 0 {
+	// A tracked session may already have a zero-length partial. The resume
+	// branch below verifies the session, file type and exact offset.
+	if offset == 0 && !(tracked && len(temps) == 1 && temps[0].sessionKey == sessionKey) {
 		if len(temps) != 0 {
 			return nil, "", false, http.StatusConflict, fmt.Errorf("an upload is already active for this target")
 		}
 
+		directory, id := filepath.Dir(targetPath), chunkUploadTargetID(targetPath)
 		for attempts := 0; attempts < 3; attempts++ {
-			token, tokenErr := newChunkUploadTempToken(targetPath, sessionKey)
+			token, tokenErr := newChunkUploadTempToken(compactUploadBinding(directory, id), sessionKey)
 			if tokenErr != nil {
 				return nil, "", false, http.StatusInternalServerError, fmt.Errorf("could not create chunk upload session: %v", tokenErr)
 			}
-			tempFilePath = targetPath + chunkUploadTempMarker + token + chunkUploadTempSuffix
+			tempFilePath = filepath.Join(directory, id+chunkUploadCompactMarker+token+chunkUploadTempSuffix)
 			outFile, err = os.OpenFile(tempFilePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fileutils.PermFile)
 			if err == nil {
 				created = true
@@ -326,7 +344,7 @@ func expireChunkUploadTemp(targetPath, tempFilePath string, timer *time.Timer) {
 
 	directory := filepath.Dir(tempFilePath)
 	parsedTarget, _, ok := parseChunkUploadTempName(directory, filepath.Base(tempFilePath))
-	if !ok || chunkUploadTargetKey(filepath.Join(directory, parsedTarget)) != chunkUploadTargetKey(targetPath) {
+	if !ok || parsedTarget != chunkUploadTargetID(targetPath) {
 		stopChunkUploadTempCleanup(tempFilePath)
 		return
 	}
@@ -365,11 +383,11 @@ func chunkUploadTempsForTarget(targetPath string) ([]chunkUploadTemp, error) {
 		return nil, err
 	}
 
-	targetKey := chunkUploadTargetKey(targetPath)
+	targetKey := chunkUploadTargetID(targetPath)
 	temps := make([]chunkUploadTemp, 0, 1)
 	for _, entry := range entries {
 		parsedTarget, sessionKey, ok := parseChunkUploadTempName(directory, entry.Name())
-		if !ok || chunkUploadTargetKey(filepath.Join(directory, parsedTarget)) != targetKey ||
+		if !ok || parsedTarget != targetKey ||
 			entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
@@ -400,18 +418,17 @@ func cleanupStaleChunkUploadTemps(directory, lockedTarget string) {
 	}
 
 	cutoff := time.Now().Add(-chunkUploadTempTTL)
-	lockedTargetKey := chunkUploadTargetKey(lockedTarget)
+	lockedTargetKey := chunkUploadTargetID(lockedTarget)
 	for _, entry := range entries {
-		targetName, _, ok := parseChunkUploadTempName(directory, entry.Name())
+		targetID, _, ok := parseChunkUploadTempName(directory, entry.Name())
 		if !ok || entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 
-		targetPath := filepath.Join(directory, targetName)
 		var unlock func()
-		if chunkUploadTargetKey(targetPath) != lockedTargetKey {
+		if targetID != lockedTargetKey {
 			var acquired bool
-			unlock, acquired = tryLockChunkUploadTarget(targetPath)
+			unlock, acquired = tryLockChunkUploadID(targetID)
 			if !acquired {
 				continue
 			}
@@ -428,6 +445,7 @@ func cleanupStaleChunkUploadTemps(directory, lockedTarget string) {
 	}
 }
 
+// Return the same target ID for authenticated old and compact fragment names.
 func parseChunkUploadTempName(directory, name string) (string, string, bool) {
 	tailLength := len(chunkUploadTempMarker) + chunkUploadTempTokenLen + len(chunkUploadTempSuffix)
 	if len(name) <= tailLength {
@@ -437,7 +455,8 @@ func parseChunkUploadTempName(directory, name string) (string, string, bool) {
 	markerStart := len(name) - tailLength
 	tokenStart := markerStart + len(chunkUploadTempMarker)
 	suffixStart := tokenStart + chunkUploadTempTokenLen
-	if name[markerStart:tokenStart] != chunkUploadTempMarker ||
+	marker := name[markerStart:tokenStart]
+	if (marker != chunkUploadTempMarker && marker != chunkUploadCompactMarker) ||
 		name[suffixStart:] != chunkUploadTempSuffix {
 		return "", "", false
 	}
@@ -452,12 +471,26 @@ func parseChunkUploadTempName(directory, name string) (string, string, bool) {
 	sessionKeyBytes := token[:chunkUploadSessionKeyBytes]
 	nonce := token[chunkUploadSessionKeyBytes : chunkUploadSessionKeyBytes+chunkUploadNonceBytes]
 	authTag := token[chunkUploadSessionKeyBytes+chunkUploadNonceBytes:]
-	targetName := name[:markerStart]
-	expectedAuthTag, err := chunkUploadAuthenticationTag(filepath.Join(directory, targetName), sessionKeyBytes, nonce)
+	stem := name[:markerStart]
+	binding := filepath.Join(directory, stem)
+	var id string
+	if marker == chunkUploadCompactMarker {
+		if len(stem) != 33 || stem[0] != '.' {
+			return "", "", false
+		}
+		if _, err = hex.DecodeString(stem[1:]); err != nil || stem != strings.ToLower(stem) {
+			return "", "", false
+		}
+		id = stem
+		binding = compactUploadBinding(directory, stem)
+	} else {
+		id = chunkUploadTargetID(binding)
+	}
+	expectedAuthTag, err := chunkUploadAuthenticationTag(binding, sessionKeyBytes, nonce)
 	if err != nil || !hmac.Equal(authTag, expectedAuthTag) {
 		return "", "", false
 	}
-	return targetName, base64.RawURLEncoding.EncodeToString(sessionKeyBytes), true
+	return id, base64.RawURLEncoding.EncodeToString(sessionKeyBytes), true
 }
 
 func removeChunkUploadTemp(tempFilePath string) {

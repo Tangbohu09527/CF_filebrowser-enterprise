@@ -6,12 +6,7 @@
         <p class="loading-text">{{ $t("prompts.operationInProgress") }}</p>
       </div>
       <div v-show="!deleting">
-        <p class="card-message" v-if="itemsToDelete.length === 1">
-          {{ $t("trash.deleteMessage") }}
-        </p>
-        <p class="card-message" v-else>
-          {{ $t("trash.deleteMessage") }}
-        </p>
+        <p class="card-message">{{ hasFolders ? $t('trash.folderHint') : $t('trash.deleteMessage') }}</p>
         <div class="delete-items-list">
         <div
           v-for="(item, index) in itemsToDelete"
@@ -37,6 +32,7 @@
             @select="preventInteraction"
             class="delete-listing-item"
           />
+          <p v-if="previewText(item)" class="folder-preview" role="status">{{ previewText(item) }}</p>
           <div v-if="getItemError(item)" class="error-banner">
             {{ getItemError(item) }}
           </div>
@@ -58,15 +54,17 @@
         type="button"
         @click="submit"
         class="button button--flat button--red"
-        aria-label="Confirm-Delete"
+        :aria-label="hasFolders && folderPreviews ? 'Confirm-Directory-Recycle' : 'Confirm-Delete'"
+        :disabled="deleting"
         :title="$t('trash.moveToTrash')">
-        {{ $t("trash.moveToTrash") }}
+        {{ hasFolders && !folderPreviews ? $t('trash.inspectFolder') : $t('trash.moveToTrash') }}
       </button>
     </div>
 </template>
 
 <script>
 import { resourcesApi } from "@/api";
+import { previewFolder } from "@/api/trash";
 import buttons from "@/utils/buttons";
 import { state, getters, mutations } from "@/store";
 import { notify } from "@/notify";
@@ -91,19 +89,23 @@ export default {
   data() {
     return {
       failedItems: [], // Array of failed items with source, path, and message
-	  succeededItems: [],
+      succeededItems: [],
+      folderPreviews: null,
       deleting: false,
     };
   },
   mounted() {
     const count = this.itemsToDelete.length;
     if (count > 0) {
-      if (state.user.deleteWithoutConfirming && count === 1) {
+      if (state.user.deleteWithoutConfirming && count === 1 && !this.hasFolders && !getters.isShare()) {
         this.submit();
       }
     }
   },
   computed: {
+    hasFolders() {
+      return this.itemsToDelete.some(item => !this.isItemDone(item) && (item.isDir || item.type === 'directory'));
+    },
     isListing() {
       return getters.isListing();
     },
@@ -215,6 +217,26 @@ export default {
         return null;
       }
     },
+    folderKey(item) {
+      return JSON.stringify([item.source, item.path]);
+    },
+    previewText(item) {
+      const preview = this.folderPreviews?.[this.folderKey(item)];
+      if (!preview) return '';
+      return preview.checkOnly ? this.$t('trash.checkOperation') : this.$t('trash.folderPreview', preview);
+    },
+    async inspectFolders() {
+      const checked = {};
+      for (const item of this.itemsToDelete) {
+        if (this.isItemDone(item) || !(item.isDir || item.type === 'directory')) continue;
+        try {
+          checked[this.folderKey(item)] = await previewFolder(item);
+        } catch (error) {
+          this.failedItems.push({ ...item, message: error.message });
+        }
+      }
+      if (!this.failedItems.length) this.folderPreviews = checked;
+    },
     async submit() {
       if (this.deleting) {
         return;
@@ -225,13 +247,24 @@ export default {
       buttons.loading("delete");
 
       try {
+        // A directory always needs an explicit preview, even when the ordinary
+        // single-file confirmation is disabled by the user.
+        if (this.hasFolders && !this.folderPreviews && !getters.isShare()) {
+          await this.inspectFolders();
+          this.deleting = false;
+          buttons.done("delete");
+          return;
+        }
         // Extract source and path from items (ignore previewUrl)
         const itemsForDelete = this.itemsToDelete.filter(item => !this.isItemDone(item)).map(item => ({
           source: item.source,
           path: item.path,
           type: item.type,
           isDir: item.isDir,
+          ...(this.folderPreviews && (item.isDir || item.type === 'directory') &&
+            { preview: this.folderPreviews[this.folderKey(item)] }),
         }));
+        this.folderPreviews = null;
 
         if (itemsForDelete.length === 0) {
           buttons.done("delete");

@@ -98,6 +98,9 @@ func trashPurgePreviewHandler(w http.ResponseWriter, r *http.Request, d *request
 	for _, id := range ids {
 		item, err := s.Peek(id)
 		if err != nil {
+			if s.IsUnwrittenRecord(id, err) {
+				continue
+			}
 			return trashStatus(err)
 		}
 		if trashAuthorizeItem(d.user, idx, scope, item) != nil || item.State != "trashed" {
@@ -180,7 +183,7 @@ func purgeTrashItem(idx *indexing.Index, scope string, d *requestContext, id str
 	if item.State == "purged" {
 		return item.State, nil
 	}
-	err = auditMutation(d, "file.purge", item.Source, item.OriginalPath, "", "", item.OperationID, func() error {
+	err = auditRecycleChange(d, item, "", func() error {
 		var e error
 		item, e = s.Purge(id, d.user.ID, d.user.Username, trash.PurgeManual)
 		return e
@@ -292,7 +295,7 @@ func cleanTrashSource(ctx context.Context, sourcePath string, cutoff time.Time) 
 			if policyErr != nil {
 				err = policyErr
 			} else if due := currentPolicy.Deadline(item); due != nil && !due.After(cutoff) {
-				err = auditMutation(nil, "file.purge", item.Source, item.OriginalPath, "", "", id, func() error {
+				err = auditRecycleChange(nil, item, "", func() error {
 					_, e := s.PurgeExpired(id, cutoff)
 					return e
 				})

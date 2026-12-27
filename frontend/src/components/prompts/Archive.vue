@@ -45,11 +45,7 @@
           min="0"
           max="9"
         />
-        <div class="archive-options settings-items">
-          <ToggleSwitch class="item" v-model="deleteAfter" 
-            :name="$t('profileSettings.deleteAfterArchive')" 
-            :description="$t('profileSettings.deleteAfterArchiveDescription')" />
-        </div>
+        <p class="archive-options">{{ $t("prompts.archiveKeepOriginals") }}</p>
       </template>
     </div>
   </div>
@@ -145,11 +141,10 @@ import { resourcesApi } from "@/api";
 import { goToItem } from "@/utils/url";
 import LoadingSpinner from "@/components/LoadingSpinner.vue";
 import FileList from "@/components/files/FileList.vue";
-import ToggleSwitch from "@/components/settings/ToggleSwitch.vue";
 
 export default {
   name: "archive",
-  components: { LoadingSpinner, FileList, ToggleSwitch },
+  components: { LoadingSpinner, FileList },
   props: {
     items: {
       type: Array,
@@ -175,13 +170,9 @@ export default {
       showFileList: false,
       showNewDirInput: false,
       newDirName: "",
-      deleteAfter: state.user?.deleteAfterArchive === true,
     };
   },
   watch: {
-    deleteAfter(newVal) {
-      mutations.updateCurrentUser({ deleteAfterArchive: newVal });
-    },
     showFileList(newVal) {
       if (!newVal) {
         this.showNewDirInput = false;
@@ -285,7 +276,7 @@ export default {
       }
     },
     async submit() {
-      if (!this.canSubmit) return;
+      if (this.creating || !this.canSubmit) return;
       this.creating = true;
       try {
         let dest = this.fullDestination;
@@ -302,9 +293,6 @@ export default {
         };
         if (this.destSource && this.destSource !== this.source) {
           payload.toSource = this.destSource;
-        }
-        if (this.deleteAfter) {
-          payload.deleteAfter = true;
         }
         await resourcesApi.createArchive(payload);
         mutations.setReload(true);

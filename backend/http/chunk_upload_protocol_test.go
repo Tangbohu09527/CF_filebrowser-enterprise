@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -332,4 +333,137 @@ type interruptedChunkReader struct{}
 
 func (interruptedChunkReader) Read([]byte) (int, error) {
 	return 0, io.ErrUnexpectedEOF
+}
+
+func TestCompactUploadNamesAndLegacyContinuation(t *testing.T) {
+	h := newChunkUploadSecurityHarness(t)
+	for _, share := range []bool{false, true} {
+		prefix := "直传"
+		if share {
+			prefix = "分享"
+		}
+		base := prefix + strings.Repeat("图", 70) + ".pdf"
+		target := "/public/" + base
+		send := func(offset int64, b string) *httptest.ResponseRecorder {
+			if share {
+				return h.sharedChunk("/"+base, offset, 8, strings.NewReader(b), false)
+			}
+			return h.authenticatedChunk(target, offset, 8, strings.NewReader(b), false)
+		}
+		if r := send(0, "ABCD"); r.Code != 200 {
+			t.Errorf("long name: share=%v status=%d", share, r.Code)
+			continue
+		}
+		temps, err := chunkUploadTempsForTarget(h.realPath(target))
+		if err != nil || len(temps) != 1 {
+			t.Fatal("missing temp", err)
+		}
+		name := filepath.Base(temps[0].path)
+		if len(name) > 110 || strings.Contains(name, base) {
+			t.Errorf("expected a bounded temporary name, length=%d", len(name))
+		}
+		stopChunkUploadTempCleanup(temps[0].path)
+		if r := send(4, "EFGH"); r.Code != 200 {
+			t.Fatalf("resume: %d", r.Code)
+		}
+		requireBytes(t, h.realPath(target), "ABCDEFGH")
+	}
+	const old = "/public/before-upgrade.pdf"
+	target := h.realPath(old)
+	prior := chunkUploadSessionKey("user:1", target, 8)
+	token, err := newChunkUploadTempToken(target, prior)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fragment := target + chunkUploadTempMarker + token + chunkUploadTempSuffix
+	if err = os.WriteFile(fragment, []byte("ABCD"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if r := h.authenticatedChunk(old, 0, 8, strings.NewReader("busy"), false); r.Code != 409 {
+		t.Fatal("old session was ignored", r.Code)
+	}
+	if r := h.authenticatedChunk(old, 4, 8, strings.NewReader("EFGH"), false); r.Code != 200 {
+		t.Fatal("old session could not resume", r.Code)
+	}
+	requireBytes(t, target, "ABCDEFGH")
+}
+
+func TestFullPartialUploadCommitsOnlyOnFinalRequest(t *testing.T) {
+	h := newChunkUploadSecurityHarness(t)
+	const id = "ed458802-cca1-41ab-aa02-17707b95561f"
+	for _, payload := range []string{"data", ""} {
+		size := strconv.Itoa(len(payload))
+		name := "/public/partial-" + size + ".bin"
+		final := h.realPath(name)
+		request := func(status bool) *http.Request {
+			path := "/api/resources"
+			if status {
+				path += "/upload-session"
+			}
+			r := httptest.NewRequest("POST", path+"?source=source1&path="+name+"&action=status", http.NoBody)
+			r.Header.Set("X-File-Upload-ID", id)
+			r.Header.Set("X-File-Total-Size", size)
+			r.Header.Set("X-File-Chunk-Offset", size)
+			return r
+		}
+		key := chunkUploadSessionKey("user:1\x00"+id, final, int64(len(payload)))
+		token, err := newChunkUploadTempToken(final, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(final+chunkUploadTempMarker+token+chunkUploadTempSuffix, []byte(payload), 0600); err != nil {
+			t.Fatal(err)
+		}
+		check := func(status bool, match string) {
+			w := httptest.NewRecorder()
+			h.router.ServeHTTP(w, request(status))
+			if w.Code != 200 || !strings.Contains(w.Body.String(), match) {
+				t.Fatalf("size=%s: %d %s", size, w.Code, w.Body.String())
+			}
+		}
+		check(true, `"state":"partial"`)
+		if _, err = os.Stat(final); !os.IsNotExist(err) {
+			t.Fatal("status published an unconfirmed temp")
+		}
+		check(false, "")
+		check(true, `"state":"completed"`)
+		requireBytes(t, final, payload)
+	}
+}
+
+func TestCompactUploadCleanupRequiresMatchingAuthenticatedTarget(t *testing.T) {
+	h := newChunkUploadSecurityHarness(t)
+	name := "/public/owned.bin"
+	target := h.realPath(name)
+	if response := h.authenticatedChunk(name, 0, 8, strings.NewReader("part"), false); response.Code != 200 {
+		t.Fatal(response.Code)
+	}
+	fragments := snapshotChunkTemps(t, target)
+	if len(fragments) != 1 {
+		t.Fatal("expected current upload")
+	}
+	live := fragments[0].path
+	stopChunkUploadTempCleanup(live)
+	forged := strings.Replace(live, chunkUploadTargetID(target), chunkUploadTargetID(target+"-other"), 1)
+	if live == forged {
+		t.Fatal("expected compact name")
+	}
+	if err := os.WriteFile(forged, []byte("ordinary"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	expired := time.Now().Add(-chunkUploadTempTTL - time.Hour)
+	for _, file := range []string{live, forged} {
+		if err := os.Chtimes(file, expired, expired); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unlock := lockChunkUploadTarget(target)
+	cleanupStaleChunkUploadTemps(filepath.Dir(target), target+"-new")
+	unlock()
+	requireBytes(t, live, "part")
+	cleanupStaleChunkUploadTemps(filepath.Dir(target), target+"-new")
+	if _, err := os.Stat(live); !os.IsNotExist(err) {
+		t.Fatal("stale temp was not cleaned", err)
+	}
+	requireBytes(t, forged, "ordinary")
 }

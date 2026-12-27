@@ -104,6 +104,48 @@ func TestTrashPurgeHTTPKeepsAuditAndRestrictsAccess(t *testing.T) {
 	}
 }
 
+func TestTrashListAndPurgePreviewSkipOnlyUnwrittenRecords(t *testing.T) {
+	root, user, id := createTrashFixture(t)
+	user.Permissions.Admin = true
+	req := trashRequest{Source: "source1", Path: "/public/sample.txt", OperationID: id}
+	if code, body := callTrash(t, user, trashPostHandler, "POST", "/api/trash", "", req); code != 200 {
+		t.Fatal(code, body)
+	}
+	orphan := filepath.Join(root, ".filebrowser-trash", "child-interrupted")
+	if err := os.Mkdir(orphan, 0700); err != nil {
+		t.Fatal(err)
+	}
+	check := func(wantOK bool) {
+		t.Helper()
+		for endpoint, handler := range map[string]handleFunc{
+			"/api/trash": trashListHandler, "/api/trash/purge/preview": trashPurgePreviewHandler,
+		} {
+			code, body := callTrash(t, user, handler, "GET", endpoint+"?source=source1", "", nil)
+			if !wantOK {
+				if code < 400 {
+					t.Errorf("%s silently ignored a damaged record", endpoint)
+				}
+				continue
+			}
+			var page trashPurgePreview
+			if code != 200 || json.Unmarshal([]byte(body), &page) != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].ID != id {
+				t.Errorf("%s: %d %s", endpoint, code, body)
+			}
+		}
+	}
+	check(true)
+	// First record was written but not yet renamed. The payload has not moved.
+	if err := os.WriteFile(filepath.Join(orphan, "record.next"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if err := os.WriteFile(filepath.Join(orphan, "content"), []byte("retain"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	requireBytes(t, filepath.Join(orphan, "content"), "retain")
+}
+
 func TestTrashDailyCleanupCatchesUpAfterRestart(t *testing.T) {
 	createTrashFixture(t) // initialize the same durable audit store used by the scheduled cleanup
 	source := t.TempDir()

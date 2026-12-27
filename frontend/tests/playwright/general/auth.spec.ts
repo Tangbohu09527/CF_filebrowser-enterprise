@@ -29,6 +29,13 @@ test("logout", async ({ browser }) => {
   await expect(page).toHaveTitle(/Graham's Filebrowser - Files/);
   let cookies = await context.cookies();
   expect(cookies.find((c) => c.name === "filebrowser_quantum_jwt")?.value).toBeDefined();
+  const expires = cookies.find((c) => c.name === "filebrowser_quantum_jwt")?.expires || 0;
+  expect(Math.abs(expires - Date.now() / 1000 - 7 * 24 * 3600)).toBeLessThan(60);
+  const renewed = page.waitForResponse(response =>
+    response.request().method() === "POST" && new URL(response.url()).pathname.endsWith("/auth/renew"));
+  await page.locator('#search-bar-input').click();
+  expect((await renewed).status()).toBe(200);
+  await page.keyboard.press('Escape');
   await page.locator('button[aria-label="logout-button"]').click();
   await page.waitForURL("**/login", { timeout: 2000 });
   await expect(page).toHaveTitle("Graham's Filebrowser - Login");

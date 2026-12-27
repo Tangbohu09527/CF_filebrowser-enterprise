@@ -107,9 +107,17 @@ definitions:
         items:
           $ref: '#/definitions/http.MoveCopyItem'
         type: array
+      failedIndexes:
+        items:
+          type: integer
+        type: array
       succeeded:
         items:
           $ref: '#/definitions/http.MoveCopyItem'
+        type: array
+      uncertainIndexes:
+        items:
+          type: integer
         type: array
     type: object
   http.ShareResponse:
@@ -154,6 +162,9 @@ definitions:
         type: boolean
       disableThumbnails:
         type: boolean
+      downloadSha256:
+        description: Only dedicated single-file links are pinned to an approved version.
+        type: string
       downloadURL:
         type: string
       downloads:
@@ -250,8 +261,7 @@ definitions:
           for zip (optional). Example: 6'
         type: integer
       deleteAfter:
-        description: 'If true, delete the source files/directories after successful
-          archive creation (optional; requires delete permission). Example: true'
+        description: 'Deprecated. Only false is accepted. Example: false'
         type: boolean
       destination:
         description: 'Full path where the archive will be created; use .zip or .tar.gz
@@ -266,14 +276,25 @@ definitions:
           "default"'
         type: string
       paths:
-        description: 'Paths of files or directories to add; directories are walked;
-          access-denied entries skipped (required). Example: ["/docs/file.txt", "/photos"]'
+        description: 'Paths of files or directories to add; directories are walked
+          recursively (required). Example: ["/docs/file.txt", "/photos"]'
         items:
           type: string
         type: array
       toSource:
         description: 'Source name where the archive file will be written (optional;
           default: fromSource). Example: "backups"'
+        type: string
+    type: object
+  http.directoryTrashRequest:
+    properties:
+      operation_id:
+        type: string
+      path:
+        type: string
+      snapshot:
+        type: string
+      source:
         type: string
     type: object
   http.duplicateGroup:
@@ -365,6 +386,8 @@ definitions:
         type: string
       purged_at:
         type: string
+      replacement:
+        type: boolean
       restore_actor:
         type: string
       restore_actor_id:
@@ -402,6 +425,8 @@ definitions:
         type: string
       operation_id:
         type: string
+      original_only:
+        type: boolean
       path:
         type: string
       purge_actor:
@@ -412,6 +437,8 @@ definitions:
         type: string
       purged_at:
         type: string
+      replacement:
+        type: boolean
       restore_actor:
         type: string
       restore_actor_id:
@@ -501,6 +528,8 @@ definitions:
     type: object
   http.trashRequest:
     properties:
+      create_parents:
+        type: boolean
       operation_id:
         type: string
       path:
@@ -522,8 +551,7 @@ definitions:
   http.unarchiveRequest:
     properties:
       deleteAfter:
-        description: 'If true, delete the archive file after successful extraction
-          (optional; default: false). Example: true'
+        description: 'Deprecated. Only false is accepted. Example: false'
         type: boolean
       destination:
         description: 'Directory path on toSource to extract into (required). Example:
@@ -780,7 +808,7 @@ definitions:
         $ref: '#/definitions/settings.LoginMethods'
       tokenExpirationHours:
         description: time in hours each web UI session token is valid for. Default
-          is 2 hours.
+          is 168 hours (7 days).
         type: integer
       totpSecret:
         description: 'secret: secret used to encrypt TOTP secrets'
@@ -1702,7 +1730,8 @@ definitions:
           timestamp
         type: boolean
       deleteAfterArchive:
-        description: delete source files after successful creation/extraction of archives
+        description: legacy preference, ignored; archives and originals are always
+          kept
         type: boolean
       deleteWithoutConfirming:
         description: delete files without confirmation
@@ -2114,6 +2143,9 @@ definitions:
         type: boolean
       disableThumbnails:
         type: boolean
+      downloadSha256:
+        description: Only dedicated single-file links are pinned to an approved version.
+        type: string
       downloadURL:
         type: string
       downloads:
@@ -2199,6 +2231,46 @@ definitions:
           "gallery"'
         type: string
     type: object
+  trash.DirectoryPreview:
+    properties:
+      bytes:
+        type: integer
+      directories:
+        type: integer
+      files:
+        type: integer
+      snapshot:
+        type: string
+    type: object
+  trash.DirectoryReceipt:
+    properties:
+      actor:
+        type: string
+      actor_id:
+        type: integer
+      bytes:
+        type: integer
+      directories:
+        type: integer
+      error_code:
+        type: string
+      files:
+        type: integer
+      moved:
+        type: integer
+      operation_id:
+        type: string
+      path:
+        type: string
+      removed:
+        type: integer
+      snapshot:
+        type: string
+      source:
+        type: string
+      state:
+        type: string
+    type: object
   trash.Item:
     properties:
       actor:
@@ -2223,6 +2295,8 @@ definitions:
         type: string
       purged_at:
         type: string
+      replacement:
+        type: boolean
       restore_actor:
         type: string
       restore_actor_id:
@@ -2337,6 +2411,9 @@ definitions:
       download:
         description: allow downloading files
         type: boolean
+      fileOrganize:
+        description: add or relocate one verified file, recycle only
+        type: boolean
       modify:
         description: allow modifying files
         type: boolean
@@ -2348,6 +2425,9 @@ definitions:
         type: boolean
       share:
         description: allow sharing files
+        type: boolean
+      shareDirect:
+        description: single-file, download-only link
         type: boolean
     type: object
   users.PinnedItems:
@@ -2450,7 +2530,8 @@ definitions:
         description: debug onlyoffice editor
         type: boolean
       deleteAfterArchive:
-        description: delete source files after successful creation/extraction of archives
+        description: legacy preference, ignored; archives and originals are always
+          kept
         type: boolean
       deleteWithoutConfirming:
         description: delete files without confirmation
@@ -3035,7 +3116,8 @@ paths:
       - Auth
   /api/auth/logout:
     post:
-      description: Returns a logout URL for the frontend to redirect to.
+      description: Revoke this web session and all of its renewals, clear the browser
+        cookie, and return a logout URL.
       parameters:
       - description: JWT token
         in: query
@@ -3046,6 +3128,12 @@ paths:
       responses:
         "200":
           description: '{"logoutUrl": "http://..."}'
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "503":
+          description: Logout could not be confirmed
           schema:
             additionalProperties:
               type: string
@@ -3181,11 +3269,10 @@ paths:
       - Auth
   /api/auth/renew:
     post:
-      consumes:
-      - application/json
-      description: Refresh the authentication token for a logged-in user.
+      description: Renew a live browser session after user activity. Dedicated API
+        tokens cannot be renewed here.
       produces:
-      - application/json
+      - text/plain
       responses:
         "200":
           description: New JWT token generated
@@ -3197,8 +3284,8 @@ paths:
             additionalProperties:
               type: string
             type: object
-        "500":
-          description: Internal server error
+        "403":
+          description: Browser session required
           schema:
             additionalProperties:
               type: string
@@ -3917,7 +4004,7 @@ paths:
       consumes:
       - application/json
       description: Performs move, copy, or rename operations on multiple resources.
-        All operations are performed atomically.
+        Every item is reported independently. Conflicting directories are never merged.
       parameters:
       - description: Move/copy request with items and action
         in: body
@@ -3954,8 +4041,16 @@ paths:
             additionalProperties:
               type: string
             type: object
+        "409":
+          description: Name conflict
+          schema:
+            $ref: '#/definitions/http.MoveCopyResponse'
         "500":
           description: All operations failed
+          schema:
+            $ref: '#/definitions/http.MoveCopyResponse'
+        "503":
+          description: Check the result before retrying
           schema:
             $ref: '#/definitions/http.MoveCopyResponse'
       summary: Move, copy, or rename resources
@@ -4072,16 +4167,16 @@ paths:
       consumes:
       - application/json
       description: |-
-        Creates a zip or tar.gz archive on the server from the given paths (files and/or directories). Server-side only; no archive bytes are returned. All items must be from the same source. Folders are walked recursively; access-denied paths are silently skipped. Requires create permission. Archive size is checked against server.maxArchiveSizeGB limit if configured.
+        Creates a zip or tar.gz archive on the server from the given paths (files and/or directories). Server-side only; no archive bytes are returned. All items must be from the same source. A denied member cancels the write. Existing files cannot be replaced. Requires create permission. Archive size is checked against server.maxArchiveSizeGB limit if configured.
 
         **Request body parameters:**
         - **fromSource** (string, required): Source name where the paths to archive live. Example: `"default"`
         - **toSource** (string, optional): Source name where the archive file will be written. Defaults to fromSource if omitted. Example: `"backups"`
-        - **paths** (array of strings, required): Paths of files or directories to add to the archive (relative to fromSource). Directories are walked; access-denied entries are skipped. Example: `["/docs/file.txt", "/photos"]`
+        - **paths** (array of strings, required): Paths of files or directories to add to the archive (relative to fromSource). Directories are walked recursively. Example: `["/docs/file.txt", "/photos"]`
         - **destination** (string, required): Full path where the archive file will be created (on toSource). Must end with .zip or .tar.gz (or format is inferred). Example: `"/backups/my-archive.zip"`
         - **format** (string, optional): Archive format. One of: `"zip"`, `"tar.gz"`. Default inferred from destination extension. Example: `"zip"`
         - **compression** (integer, optional): Gzip compression level for tar.gz only (0–9). 0 = default. Ignored for zip. Example: `6`
-        - **deleteAfter** (boolean, optional): If true, delete source files/directories after successful creation. Requires delete permission. Example: `true`
+        - **deleteAfter** (boolean, optional): Must be false. Recycle originals separately after verifying the output.
       parameters:
       - description: 'Request body: fromSource, toSource (optional), paths, destination,
           format (optional), compression (optional)'
@@ -4117,6 +4212,12 @@ paths:
             additionalProperties:
               type: string
             type: object
+        "409":
+          description: Target name already in use
+          schema:
+            additionalProperties:
+              type: string
+            type: object
         "413":
           description: Request Entity Too Large (archive size exceeds maxArchiveSizeGB
             limit)
@@ -4126,6 +4227,12 @@ paths:
             type: object
         "500":
           description: Internal server error
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "503":
+          description: Check the destination before any further action
           schema:
             additionalProperties:
               type: string
@@ -4418,7 +4525,7 @@ paths:
         - **toSource** (string, optional): Source name where contents will be extracted. Defaults to fromSource if omitted. Example: `"restored"`
         - **path** (string, required): Path to the archive file (on fromSource). Must be .zip, .tar.gz, or .tgz. Example: `"/downloads/data.zip"`
         - **destination** (string, required): Directory path (on toSource) to extract into. Example: `"/projects/imported"`
-        - **deleteAfter** (boolean, optional): If true, delete the archive file after successful extraction. Default: false. Example: `true`
+        - **deleteAfter** (boolean, optional): Must be false. Recycle originals separately after verifying the output.
       parameters:
       - description: 'Request body: fromSource, toSource (optional), path, destination,
           deleteAfter (optional)'
@@ -4455,6 +4562,12 @@ paths:
             additionalProperties:
               type: string
             type: object
+        "409":
+          description: Target name already in use
+          schema:
+            additionalProperties:
+              type: string
+            type: object
         "413":
           description: Request Entity Too Large (archive size exceeds maxArchiveSizeGB
             limit)
@@ -4464,6 +4577,12 @@ paths:
             type: object
         "500":
           description: Internal server error
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "503":
+          description: Check the destination before any further action
           schema:
             additionalProperties:
               type: string
@@ -4959,6 +5078,10 @@ paths:
       responses:
         "200":
           description: List of search results with source field populated
+          headers:
+            X-Search-Truncated:
+              description: true when more authorized matches exist
+              type: string
           schema:
             items:
               $ref: '#/definitions/indexing.SearchResult'
@@ -4969,6 +5092,10 @@ paths:
             additionalProperties:
               type: string
             type: object
+        "503":
+          description: Index temporarily unavailable
+          schema:
+            $ref: '#/definitions/http.HttpResponse'
       summary: Search Files
       tags:
       - Tools
@@ -4992,6 +5119,10 @@ paths:
         in: query
         name: limit
         type: integer
+      - description: trashed, restored, issues or omit for all non-purged records
+        in: query
+        name: state
+        type: string
       produces:
       - application/json
       responses:
@@ -5127,6 +5258,69 @@ paths:
           schema:
             $ref: '#/definitions/http.HttpResponse'
       summary: Restore a recycled file without overwriting an existing target
+      tags:
+      - Trash
+  /api/trash/directories:
+    post:
+      parameters:
+      - description: Confirmed preview
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/http.directoryTrashRequest'
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/trash.DirectoryReceipt'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/http.HttpResponse'
+      summary: Recycle files from the confirmed snapshot and remove only empty directories
+      tags:
+      - Trash
+  /api/trash/directories/{id}:
+    get:
+      parameters:
+      - description: Source
+        in: query
+        name: source
+        required: true
+        type: string
+      - description: Operation ID
+        in: path
+        name: id
+        required: true
+        type: string
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/trash.DirectoryReceipt'
+      summary: Check the outcome of a directory recycle without retrying it
+      tags:
+      - Trash
+  /api/trash/directories/preview:
+    get:
+      parameters:
+      - description: Source
+        in: query
+        name: source
+        required: true
+        type: string
+      - description: Directory
+        in: query
+        name: path
+        required: true
+        type: string
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/trash.DirectoryPreview'
+      summary: Inspect a directory before recycling its files
       tags:
       - Trash
   /api/trash/purge:

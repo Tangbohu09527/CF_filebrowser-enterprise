@@ -4,11 +4,15 @@ import { chromium, expect } from "@playwright/test";
 // Perform authentication and store auth state
 async function globalSetup() {
   const browser: Browser = await chromium.launch();
-  const context = await browser.newContext();
+  const context = await browser.newContext({ locale: "en-US" });
   const page: Page = await context.newPage();
 
-  await page.goto("http://127.0.0.1/");
-  await page.waitForURL("**/files/", { timeout: 1000 });
+  // The router can select the only source before the initial page load ends.
+  await Promise.all([
+    page.waitForURL("**/files/", { waitUntil: "commit", timeout: 1000 }),
+    page.goto("http://127.0.0.1/"),
+  ]);
+  await page.waitForURL("**/files/playwright-files/", { timeout: 5000 });
 
   await expect(page).toHaveTitle("Graham's Filebrowser - Files - playwright-files");
 

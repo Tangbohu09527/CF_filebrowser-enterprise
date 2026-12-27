@@ -395,7 +395,7 @@ func loginWithOidcUser(w http.ResponseWriter, r *http.Request, username string, 
 
 	expires := time.Hour * time.Duration(config.Auth.TokenExpirationHours)
 	// Generate a signed token for the user
-	tokenString, _, err2 := auth.MakeSignedTokenAPI(user, "WEB_TOKEN_"+utils.InsecureRandomIdentifier(4), expires, user.Permissions, false)
+	tokenString, claim, err2 := auth.SignWebSession(user, expires, "")
 	if err2 != nil {
 		// Handle potential errors during token generation
 		if strings.Contains(err2.Error(), "key already exists with same name") {
@@ -404,9 +404,7 @@ func loginWithOidcUser(w http.ResponseWriter, r *http.Request, username string, 
 		return http.StatusInternalServerError, fmt.Errorf("failed to generate authentication token for user %s: %v", username, err)
 	}
 
-	// Add 30 minutes buffer so expired token doesn't get automatically deleted by the browser
-	// This allows backend to identify expired sessions and provide better user feedback
-	expiresTime := time.Now().Add(expires).Add(time.Minute * 30)
+	expiresTime := claim.RegisteredClaims.ExpiresAt.Time
 
 	// Set the authentication token as an HTTP cookie
 	// Get the correct domain for cookie - prefer X-Forwarded-Host from reverse proxy

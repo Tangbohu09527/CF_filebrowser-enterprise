@@ -17,6 +17,8 @@ test("sidebar links", async({ page, checkForErrors }) => {
 
   // Assert that the <a> does not contain the text 'Help'
   await expect(credits.locator("span").locator("a")).not.toHaveText('Help');
+  await expect(page.locator('nav a[href*="github.com"]')).toHaveCount(0);
+  await expect(credits).not.toContainText("testingCommit");
   // Check for console errors
   checkForErrors();
 });

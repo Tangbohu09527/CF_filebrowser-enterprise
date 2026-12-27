@@ -51,14 +51,9 @@ class UploadManager {
     this.queue = reactive([]);
     this.activeUploads = 0;
     this.nextId = 0;
-    this.overwriteAll = null; // null: ask, true: overwrite, false: skip
-    this.isPausedForConflict = false;
     this.isOverallPaused = false;
-    this.onConflict = () => {}; // Callback for UI
-    this.hadActiveUploads = false; // Track if we've had active uploads
-    this.conflictingFolder = null; // Track the folder name that caused conflict
-    this.pendingItems = null; // Store pending items during conflict resolution
-    this.probedDirs = new Set(); // Track directories that were probed/created during conflict check
+    this.hadActiveUploads = false;
+    this.onConflict = () => {};
     this.progressTimeouts = new Map(); // Track progress timeouts per upload ID
     this.PROGRESS_TIMEOUT_MS = 10000; // 10 seconds without progress = pause
   }
@@ -76,87 +71,41 @@ class UploadManager {
       basePath += "/";
     }
 
-    // Pre-upload conflict check for top-level directories
-    // Skip probing if overwrite is already true or overwriteAll is set
-    if (this.overwriteAll === null && !overwrite) {
-      const topLevelDirs = new Set();
-      for (const item of items) {
-        if (item.relativePath?.includes('/')) {
-          topLevelDirs.add(item.relativePath.split('/')[0]);
+    // Never store an answer on the manager. Each prompt owns its pending
+    // selection, even if another batch is queued before the answer arrives.
+    const source = state.req?.source;
+    const shareHash = getters.isShare() ? state.shareInfo?.hash : null;
+    // A drop may explicitly target a different folder from the visible one.
+    // An unseen name must go through the server's no-replace check.
+    const current = (state.req?.path || "/").replace(/\/+$/, "");
+    const existing = new Set(basePath.replace(/\/+$/, "") === current
+      ? (state.req?.items || []).map(row => row.name) : []);
+    const approved = new Set();
+    const prepare = batch => {
+      const top = new Set(batch.filter(item => item.relativePath?.includes("/"))
+        .map(item => item.relativePath.split("/")[0]));
+      const folder = [...top].find(name => !overwrite && !approved.has(name) && existing.has(name));
+      if (!folder) return this.enqueue(basePath, batch, source, shareHash, approved, overwrite);
+      let settled = false;
+      this.onConflict(answer => {
+        if (settled) return;
+        settled = true;
+        if (answer === true) {
+          approved.add(folder);
+          return prepare(batch);
         }
-      }
+        const name = answer?.rename?.trim();
+        if (!name || [".", ".."].includes(name) || /[/\\]/.test(name) || top.has(name) || existing.has(name)) return;
+        const renamed = batch.map(item => item.relativePath?.startsWith(`${folder}/`)
+          ? { ...item, relativePath: `${name}${item.relativePath.slice(folder.length)}` }
+          : item);
+        return prepare(renamed);
+      }, folder, [...new Set([...existing, ...top])]);
+    };
+    return prepare(Array.from(items));
+  }
 
-      if (topLevelDirs.size > 0) {
-        // First try using state.req.items if available (regular uploads)
-        const existingItems = new Set(state.req?.items?.map(i => i.name) || []);
-        let conflictingDirs = [...topLevelDirs].filter(dir => existingItems.has(dir));
-        let probedDirs = new Set();
-
-        // If state.req.items is not available (upload shares), probe the server
-        if (existingItems.size === 0 && topLevelDirs.size > 0) {
-          // Probe each top-level directory to check for conflicts
-          const probeResults = await Promise.all(
-            [...topLevelDirs].map(async (dirName) => {
-              try {
-                const testPath = `${basePath}${dirName}`;
-                if (getters.isShare()) {
-                  await resourcesApi.postPublic(state.shareInfo?.hash, testPath, new Blob([]), false, undefined, {}, true);
-                } else {
-                  await resourcesApi.post(state.req?.source, testPath, new Blob([]), false, undefined, {}, true);
-                }
-                // No conflict - directory was created successfully
-                // Mark it so we can skip it later in the queue
-                return { dirName, conflict: false, probed: true };
-              } catch (err) {
-                // 409 means conflict
-                if (err?.response?.status === 409) {
-                  return { dirName, conflict: true, probed: false };
-                }
-                // Other errors are actual failures, treat as no conflict for now
-                return { dirName, conflict: false, probed: false };
-              }
-            })
-          );
-          conflictingDirs = probeResults
-            .filter(result => result.conflict)
-            .map(result => result.dirName);
-          // Track which directories we successfully probed (created)
-          probedDirs = new Set(
-            probeResults
-              .filter(result => result.probed)
-              .map(result => result.dirName)
-          );
-        }
-
-        if (conflictingDirs.length > 0) {
-          // Store the conflicting folder name (take the first one for now)
-          this.conflictingFolder = conflictingDirs[0];
-          this.pendingItems = items;
-
-          this.onConflict(resolution => {
-            if (resolution === true) {
-              // User chose overwrite - set the flag and add with overwrite=true
-              this.overwriteAll = true;
-              this.add(basePath, items, true);
-            } else if (resolution?.rename) {
-              // User chose rename - continue with renamed items
-              this.conflictingFolder = null;
-              this.add(basePath, this.pendingItems, false);
-            } else {
-              // User cancelled
-              this.overwriteAll = null;
-              this.conflictingFolder = null;
-              this.pendingItems = null;
-            }
-          });
-          return;
-        }
-        // Store probed directories so we can skip them in queue processing
-        this.probedDirs = probedDirs;
-      }
-    }
-
-    const effectiveOverwrite = this.overwriteAll || overwrite;
+  enqueue(basePath, items, source, shareHash, approved, overwrite) {
     const dirs = new Set();
     for (const item of items) {
       if (item.relativePath) {
@@ -172,19 +121,18 @@ class UploadManager {
     }
 
     const newUploads = [];
+    // Keep parent identity local to this selection, even for two drops at the
+    // same path. Independent branches can still use the concurrency limit.
+    const parents = new Map();
+    const parentOf = path => parents.get(path.slice(0, path.lastIndexOf("/") + 1));
 
     if (dirs.size > 0) {
-      // Sort paths to ensure parent directories are created before children.
+      // Build parents before linking descendants.
       const sortedDirs = [...dirs].sort();
 
       for (const dir of sortedDirs) {
         const pathParts = dir.slice(0, -1).split("/");
         const dirName = pathParts[pathParts.length - 1];
-
-        // Skip top-level directories that were already created during probing
-        if (pathParts.length === 1 && this.probedDirs.has(dirName)) {
-          continue;
-        }
 
         const upload = {
           id: this.nextId++,
@@ -193,12 +141,13 @@ class UploadManager {
           progress: 0,
           status: "pending",
           type: "directory",
-          isToplevelDir: pathParts.length === 1,
+          parent: parentOf(dir.slice(0, -1)),
           path: `${basePath}${dir}`,
-          source: state.req?.source,
-          overwrite: effectiveOverwrite,
+          source, shareHash,
+          overwrite: overwrite || approved.has(pathParts[0]),
         };
 
+        parents.set(dir, upload);
         newUploads.push(upload);
       }
     }
@@ -217,10 +166,10 @@ class UploadManager {
         chunkOffset: 0,
         status: "pending", // pending, uploading, paused, completed, error
         xhr: null,
-        path: destinationPath, // Full destination path
-        source: state.req?.source,
-        shareHash: getters.isShare() ? state.shareInfo?.hash : null,
-        overwrite: effectiveOverwrite,
+        path: destinationPath,
+        parent: parentOf(relativePath),
+        source, shareHash,
+        overwrite: overwrite || (relativePath.includes("/") && approved.has(relativePath.split("/")[0])),
         lastProgressTime: null, // Track when progress was last updated
         connectionIssue: false, // Flag for connection-related issues
       };
@@ -234,48 +183,31 @@ class UploadManager {
       );
     }
 
-    this.queue.push(...newUploads, ...fileUploads);
-
-    // Clean up pending items after successful add
-    this.pendingItems = null;
-    this.conflictingFolder = null;
-    this.probedDirs.clear();
+    newUploads.push(...fileUploads);
+    this.queue.push(...newUploads);
 
     this.processQueue();
     return newUploads;
   }
 
   async processQueue() {
-    if (this.isPausedForConflict) {
-      return;
-    }
-
     if (this.isOverallPaused) {
       return;
     }
 
     const maxConcurrent = state.user?.fileLoading?.maxConcurrentUpload || 3;
-    while (
-      this.activeUploads < maxConcurrent &&
-      this.hasPending()
-    ) {
-      const upload = this.queue.find((item) => item.status === "pending");
-      if (upload) {
-        if (this.overwriteAll) {
-          upload.overwrite = true;
-        }
-        this.start(upload.id);
-      }
+    while (this.activeUploads < maxConcurrent) {
+      const upload = this.nextPending();
+      if (!upload) break;
+      this.start(upload.id);
     }
 
     // Update isUploading state based on whether there are active or pending uploads
-    const hasActiveOrPending = this.activeUploads > 0 || this.hasPending();
+    const hasActiveOrPending = this.activeUploads > 0 || !!this.nextPending();
     mutations.setIsUploading(hasActiveOrPending);
 
     // Only reload when we transition from having active uploads to having none
-    const hasNoActiveOrPending = this.activeUploads === 0 && !this.hasPending();
-    if (this.hadActiveUploads && hasNoActiveOrPending) {
-      console.log("all uploads processed  ", this.queue);
+    if (this.hadActiveUploads && !hasActiveOrPending) {
       // Only reload if there are no errors or conflicts - keep prompt open so users can see and retry
       const hasErrorsOrConflicts = this.queue.some((item) =>
         item.status === "error" || item.status === "conflict"
@@ -284,13 +216,12 @@ class UploadManager {
         mutations.setReload(true);
       }
       this.hadActiveUploads = false; // Reset the flag
-      this.overwriteAll = null; // Reset for next batch of uploads
     }
   }
 
   start(id) {
     const upload = this.findById(id);
-    if (upload?.status !== "pending") {
+    if (upload?.status !== "pending" || (upload.parent && upload.parent.status !== "completed")) {
       console.log(
         `upload.js: Cannot start upload for id ${id}. Status is not 'pending' or upload not found.`,
         upload
@@ -311,8 +242,8 @@ class UploadManager {
     upload.status = "uploading";
 
     try {
-      if (getters.isShare()) {
-        await resourcesApi.postPublic(state.shareInfo?.hash, upload.path, new Blob([]), upload.overwrite, undefined, {}, true);
+      if (upload.shareHash) {
+        await resourcesApi.postPublic(upload.shareHash, upload.path, new Blob([]), upload.overwrite, undefined, {}, true);
       } else {
         await resourcesApi.post(upload.source, upload.path, new Blob([]), upload.overwrite, undefined, {}, true);
       }
@@ -334,47 +265,10 @@ class UploadManager {
 
     const chunkSize = this.chunkSizeBytes();
 
-    if (!upload.uploadId && upload.size < chunkSize) {
-      const progress = (percent) => {
-        this.updateProgress(upload, percent);
-      };
-
-      // Start progress timeout monitoring
-      upload.lastProgressTime = Date.now();
-      this.startProgressTimeout(upload);
-
-      try {
-        let promise;
-        if (getters.isShare()) {
-          promise = resourcesApi.postPublic(state.shareInfo?.hash, upload.path, upload.file, upload.overwrite, progress, {
-            "X-File-Total-Size": upload.size,
-          });
-        } else {
-          promise = resourcesApi.post(upload.source, upload.path, upload.file, upload.overwrite, progress, {
-            "X-File-Total-Size": upload.size,
-          });
-        }
-
-        upload.xhr = promise.xhr;
-        await promise;
-
-        // Clear timeout on successful completion
-        this.clearProgressTimeout(upload.id);
-        upload.status = "completed";
-        upload.progress = 100;
-        upload.connectionIssue = false;
-      } catch (err) {
-        this.clearProgressTimeout(upload.id);
-        await this.handleUploadError(upload, err);
-      } finally {
-        this.activeUploads--;
-        upload.xhr = null;
-        this.processQueue();
-      }
-      return;
-    }
-
+    // Small files use a single tracked chunk too. After a lost response
+    // a retry checks the same receipt instead of offering another overwrite.
     try {
+      let finalizePartial = false;
       if (upload.uploadId) {
         const result = await this.requestUploadSession(upload, "status");
         if (upload.status !== "uploading") return;
@@ -386,19 +280,27 @@ class UploadManager {
           upload.uploadId = null;
           upload.chunkOffset = 0;
         } else if (result.state === "partial") {
+          if (!Number.isSafeInteger(result.offset) || result.offset < 0 || result.offset > upload.size) {
+            throw new Error(i18n.global.t("prompts.uploadStatusUnknown"));
+          }
           upload.chunkOffset = result.offset;
+          // A full temporary file can survive a restart before publication.
+          // Finish with an empty chunk at the same offset and verify its receipt.
+          finalizePartial = result.offset === upload.size;
         } else if (result.state !== "missing" || upload.chunkOffset !== 0) {
           throw new Error(i18n.global.t("prompts.uploadStatusUnknown"));
         }
       }
       upload.uploadId ||= randomUuid();
 
-      while (upload.chunkOffset < upload.size && upload.status === "uploading") {
+      let sendEmpty = upload.size === 0 || finalizePartial;
+      while ((sendEmpty || upload.chunkOffset < upload.size) && upload.status === "uploading") {
+        sendEmpty = false;
         const offset = upload.chunkOffset;
         const chunk = upload.file.slice(offset, offset + chunkSize);
         const chunkProgress = (percent) => {
           const totalLoaded = offset + (percent / 100) * chunk.size;
-          this.updateProgress(upload, Math.round((totalLoaded / upload.size) * 100));
+          this.updateProgress(upload, upload.size ? Math.round((totalLoaded / upload.size) * 100) : 0);
         };
         const headers = {
           "X-File-Upload-ID": upload.uploadId,
@@ -416,6 +318,12 @@ class UploadManager {
         upload.chunkOffset = offset + chunk.size;
       }
 
+      if (finalizePartial && upload.status === "uploading") {
+        const result = await this.requestUploadSession(upload, "status");
+        if (result.state !== "completed") {
+          throw new Error(i18n.global.t("prompts.uploadStatusUnknown"));
+        }
+      }
       if (upload.status === "uploading") this.markCompleted(upload);
     } catch (err) {
       if (upload.status === "uploading") await this.handleUploadError(upload, err);
@@ -467,11 +375,20 @@ class UploadManager {
         this.resume(upload.id);
       }
     });
+    this.processQueue();
   }
 
   pause(id) {
     const upload = this.findById(id);
     if (upload?.status !== "uploading") return;
+    if (upload.type === "directory") {
+      // Let mkdir finish once. Pause its waiting children so the resume
+      // button remains available even if no file request has started yet.
+      for (const job of this.queue) {
+        if (job.status === "pending" && job.parent?.id === id) job.status = "paused";
+      }
+      return;
+    }
     upload.status = "paused";
     upload.xhr?.abort();
     this.clearProgressTimeout(id);
@@ -504,7 +421,7 @@ class UploadManager {
   }
 
   updateProgress(upload, progress) {
-    upload.progress = progress;
+    upload.progress = Math.min(progress, 99);
     upload.lastProgressTime = Date.now();
     upload.connectionIssue = false; // Clear connection issue on successful progress
     // Reset the timeout whenever we get progress
@@ -519,7 +436,7 @@ class UploadManager {
       upload.connectionIssue = false; // Clear connection issue on resume
       const progress =
         upload.size > 0 ? (upload.chunkOffset / upload.size) * 100 : 0;
-      upload.progress = Math.round(progress * 10) / 10;
+      upload.progress = Math.min(Math.round(progress * 10) / 10, 99);
       this.processQueue();
     }
   }
@@ -535,6 +452,7 @@ class UploadManager {
         const result = await this.requestUploadSession(upload, "cancel");
         if (result.state === "completed") {
           this.markCompleted(upload);
+          this.processAfterRemoval();
           return;
         }
         if (result.state !== "cancelled" && result.state !== "failed") {
@@ -548,8 +466,32 @@ class UploadManager {
     } else {
       upload.xhr?.abort();
     }
-    const index = this.queue.findIndex((item) => item.id === id);
-    if (index !== -1) this.queue.splice(index, 1);
+    this.removeJob(upload);
+    this.processAfterRemoval();
+  }
+
+  processAfterRemoval() {
+    if (this.isOverallPaused) {
+      // Keep waiting siblings resumable. A completed folder cannot resume a queue.
+      for (const job of this.queue) {
+        if (job.status === "pending") job.status = "paused";
+      }
+      this.isOverallPaused = this.queue.some(job => job.status === "paused");
+    }
+    this.processQueue();
+  }
+
+  removeJob(upload) {
+    // A cancelled or discarded parent must not leave blocked jobs in the queue.
+    const removed = new Set([upload.id]);
+    if (upload.type === "directory" && upload.status !== "completed") {
+      for (const job of this.queue) {
+        if (job.parent && removed.has(job.parent.id)) removed.add(job.id);
+      }
+    }
+    for (let i = this.queue.length - 1; i >= 0; i--) {
+      if (removed.has(this.queue[i].id)) this.queue.splice(i, 1);
+    }
   }
 
   retry(id, overwrite = false) {
@@ -576,10 +518,11 @@ class UploadManager {
       if (state.user.fileLoading?.clearAll) {
         if (status === "error" || status === "conflict" || status === "paused") {
           this.clearProgressTimeout(upload.id);
-          this.queue.splice(i, 1);
+          this.removeJob(upload);
         }
       }
     }
+    if (this.isOverallPaused) this.processAfterRemoval();
     // If we had completed uploads and the queue is now empty, trigger reload
     if (hadCompleted && this.queue.length === 0) {
       mutations.setReload(true);
@@ -590,38 +533,9 @@ class UploadManager {
     return this.queue.find((item) => item.id === id);
   }
 
-  hasPending() {
-    return this.queue.some((item) => item.status === "pending");
-  }
-
-  getConflictingFolder() {
-    return this.conflictingFolder;
-  }
-
-  async renameFolder(oldName, newName) {
-    if (!oldName || !newName || !this.pendingItems) {
-      throw new Error("Invalid parameters for folder rename");
-    }
-
-    // Update all items in the pending items that reference the old folder name
-    const updatedItems = this.pendingItems.map(item => {
-      if (item.relativePath) {
-        const pathParts = item.relativePath.split("/");
-        if (pathParts[0] === oldName) {
-          // Replace the first part of the path with the new name
-          pathParts[0] = newName;
-          return {
-            ...item,
-            relativePath: pathParts.join("/")
-          };
-        }
-      }
-      return item;
-    });
-
-    // Store the updated items for processing
-    this.pendingItems = updatedItems;
-    return true;
+  nextPending() {
+    return this.queue.find(job => job.status === "pending" &&
+      (!job.parent || job.parent.status === "completed"));
   }
 
   async handleUploadError(upload, err) {

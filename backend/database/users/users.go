@@ -55,6 +55,8 @@ type WebAuthnCredential struct {
 
 type AuthToken struct {
 	MinimalAuthToken
+	WebSession         string      `json:"sid,omitempty" swaggerignore:"true"`
+	CredentialTag      string      `json:"credentialTag,omitempty" swaggerignore:"true"`
 	Key                string      `json:"key,omitempty"` // for backward compatibility
 	Token              string      `json:"token,omitempty"`
 	Name               string      `json:"name,omitempty"`
@@ -216,7 +218,7 @@ type NonAdminEditable struct {
 	OtpEnabled                 bool                 `json:"otpEnabled"`                 // allow non-admin users to disable their own OTP
 	SidebarLinks               []SidebarLink        `json:"sidebarLinks"`               // customizable sidebar links
 	HideFilesInTree            bool                 `json:"hideFilesInTree"`            // hide files in the sidebar tree navigation, when true, will show only directories.
-	DeleteAfterArchive         bool                 `json:"deleteAfterArchive"`         // delete source files after successful creation/extraction of archives
+	DeleteAfterArchive         bool                 `json:"deleteAfterArchive"`         // legacy preference, ignored; archives and originals are always kept
 	PreferEditorForMarkdown    bool                 `json:"preferEditorForMarkdown"`    // prefer editor first for markdown files instead of the Markdown Viewer
 	ShowFirstLogin             bool                 `json:"showFirstLogin"`
 	PasskeyCredentials         []WebAuthnCredential `json:"passkeyCredentials,omitempty"`

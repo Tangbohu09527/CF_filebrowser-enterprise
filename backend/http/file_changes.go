@@ -31,9 +31,24 @@ func operationHeader(r *http.Request) string {
 	return id
 }
 
+// Recycle operations keep their original path in the administrative audit.
+// On restore/purge the existing overwrite flag identifies a saved pre-replacement
+// version. Only the authenticated on-disk record can supply this bit, never an ID.
+func auditRecycleChange(d *requestContext, item *trash.Item, destination string, mutate func() error) error {
+	action, targetSource := auditdb.ActionFilePurge, ""
+	if destination != "" {
+		action, targetSource = auditdb.ActionFileRestore, item.Source
+	}
+	return auditFileChange(d, action, item.Source, item.OriginalPath, targetSource, destination, item.OperationID, item.Replacement, mutate)
+}
+
+func auditMutation(d *requestContext, action auditdb.Action, source, filename, targetSource, target, objectID string, mutate func() error) error {
+	return auditFileChange(d, action, source, filename, targetSource, target, objectID, false, mutate)
+}
+
 // Reserve the audit row before publishing bytes. After a process interruption the
 // recovered unknown row tells consumers to rescan the affected directory.
-func auditMutation(d *requestContext, action auditdb.Action, source, filename, targetSource, target, objectID string, mutate func() error) error {
+func auditFileChange(d *requestContext, action auditdb.Action, source, filename, targetSource, target, objectID string, replacement bool, mutate func() error) error {
 	if store == nil || store.Audit == nil {
 		return errAuditQueryUnavailable
 	}
@@ -45,6 +60,9 @@ func auditMutation(d *requestContext, action auditdb.Action, source, filename, t
 		Source: source, Path: path.Join("/", filepath.ToSlash(filename)), TargetSource: targetSource, OperationID: objectID,
 		Origin: auditdb.OriginHTTP, AuthMethod: auditdb.AuthMethodInternal}
 	ev.CanonicalPath = ev.Path
+	if replacement {
+		ev.Metadata = &auditdb.MetadataV1{SchemaVersion: auditdb.CurrentMetadataSchemaVersion, Overwrite: &replacement}
+	}
 	if target != "" {
 		ev.TargetPath = path.Join("/", filepath.ToSlash(target))
 		ev.TargetCanonicalPath = ev.TargetPath
@@ -102,14 +120,21 @@ func auditMutation(d *requestContext, action auditdb.Action, source, filename, t
 		}
 	}
 	_, saveErr := store.Audit.Finalize(ev.RequestID, auditdb.Finalization{Result: result, HTTPStatus: &status})
+	if saveErr != nil && err == nil {
+		// The mutation ran successfully. Never invite replay when just the
+		// receipt failed to settle; recovery will reconcile the pending row.
+		return errors.Join(safefile.ErrUncertain, saveErr)
+	}
 	return errors.Join(err, saveErr)
 }
 
+// Purge removes only historical bytes. The original trash or overwrite already
+// reported the live change, and another file may now occupy that path.
 func fileMutation(action auditdb.Action) bool {
 	switch action {
 	case auditdb.ActionFileUpload, auditdb.ActionFileModify, auditdb.ActionFileMkdir,
 		auditdb.ActionFileMove, auditdb.ActionFileRename, auditdb.ActionFileCopy,
-		auditdb.ActionFileDelete, auditdb.ActionFileTrash, auditdb.ActionFilePurge,
+		auditdb.ActionFileDelete, auditdb.ActionFileTrash,
 		auditdb.ActionFileRestore, auditdb.ActionArchiveCreate, auditdb.ActionArchiveExtract,
 		auditdb.ActionOnlyOfficeSave, auditdb.ActionWebDAVWrite:
 		return true
@@ -242,6 +267,13 @@ func fileChangesHandler(w http.ResponseWriter, r *http.Request, d *requestContex
 			continue
 		}
 		from, to := scoped(ev.Source, ev.Path), scoped(ev.TargetSource, ev.TargetPath)
+		if ev.Action == auditdb.ActionFileRestore {
+			backup := ev.Metadata != nil && ev.Metadata.Overwrite != nil && *ev.Metadata.Overwrite
+			// Compare the original audit paths even when the destination is outside this root.
+			if backup || (ev.TargetPath != "" && ev.TargetPath != ev.Path) {
+				from = ""
+			}
+		}
 		if from == "" && to == "" {
 			continue
 		}
@@ -260,6 +292,17 @@ func fileChangesHandler(w http.ResponseWriter, r *http.Request, d *requestContex
 				to = counterpart(ev.TargetSource, candidate)
 			}
 		}
+		// Dotted components are outside the material tool's path grammar.
+		// Keep the visible endpoint of a move, and always advance the cursor.
+		if strings.Contains(from, "/.") {
+			from = ""
+		}
+		if strings.Contains(to, "/.") {
+			to = ""
+		}
+		if from == "" && to == "" {
+			continue
+		}
 		change := visibleChange{
 			Action: ev.Action, Path: from, Target: to, Cursor: ev.Cursor, Timestamp: ev.TimestampUTC,
 			OperationID: ev.OperationID, Uncertain: ev.Result == auditdb.ResultUnknown,
@@ -267,7 +310,7 @@ func fileChangesHandler(w http.ResponseWriter, r *http.Request, d *requestContex
 		// Keep the original field for older clients. A trash object ID is never
 		// evidence that the consumer itself performed this change.
 		switch ev.Action {
-		case auditdb.ActionFileTrash, auditdb.ActionFileRestore, auditdb.ActionFilePurge:
+		case auditdb.ActionFileTrash, auditdb.ActionFileRestore:
 			change.TrashID = ev.OperationID
 		}
 		changes = append(changes, change)

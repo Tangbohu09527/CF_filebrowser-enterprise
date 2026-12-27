@@ -1,10 +1,13 @@
 package http
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +16,9 @@ import (
 	auditdb "github.com/gtsteffaniak/filebrowser/backend/database/audit"
 	dbshare "github.com/gtsteffaniak/filebrowser/backend/database/share"
 	"github.com/gtsteffaniak/filebrowser/backend/database/users"
+	"github.com/gtsteffaniak/filebrowser/backend/indexing"
 	"github.com/gtsteffaniak/filebrowser/backend/preview"
+	"github.com/gtsteffaniak/filebrowser/backend/trash"
 )
 
 func TestChangeFeedTracksRecycleRestorePurgeAndRestrictsReaders(t *testing.T) {
@@ -49,8 +54,8 @@ func TestChangeFeedTracksRecycleRestorePurgeAndRestrictsReaders(t *testing.T) {
 		t.Fatal(status)
 	}
 	status, body = callTrash(t, admin, fileChangesHandler, http.MethodGet, "/api/changes?source=source1&root=/public&after=0", "", nil)
-	if status != 200 || !strings.Contains(body, "file.purge") {
-		t.Fatalf("%d %s", status, body)
+	if status != 200 || strings.Contains(body, "file.purge") || !strings.Contains(body, "file.trash") {
+		t.Fatalf("only the original recycle changed the live path: %d %s", status, body)
 	}
 	prev, global := config.Auth, settings.Config.Auth
 	t.Cleanup(func() { config.Auth = prev; settings.Config.Auth = global })
@@ -70,7 +75,7 @@ func TestChangeFeedTracksRecycleRestorePurgeAndRestrictsReaders(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer "+token)
 		w := httptest.NewRecorder()
 		withAdmin(auditQueryHandler)(w, req)
-		if w.Code != tc.status || (w.Code == 200 && !strings.Contains(w.Body.String(), "sample.txt")) {
+		if w.Code != tc.status || (w.Code == 200 && (!strings.Contains(w.Body.String(), "sample.txt") || !strings.Contains(w.Body.String(), "file.purge"))) {
 			t.Fatalf("audit permission/filter %d, expected %d", w.Code, tc.status)
 		}
 	}
@@ -128,6 +133,11 @@ func TestUploadRenameReplaceDeleteFeed(t *testing.T) {
 }
 
 func TestMoveIncludesOnlyAuthorizedCounterpartOfSelectedDirectory(t *testing.T) {
+	if preview.GetService() == nil {
+		if err := preview.StartPreviewGenerator(1, t.TempDir()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	source, _, _ := createTrashFixture(t)
 	user := saveAPITokenTestUser(t, "knowledge-reader", source, users.Permissions{Browse: true, Modify: true, Create: true, Delete: true})
 	t.Setenv("FILEBROWSER_KNOWLEDGE_READER", user.Username)
@@ -273,6 +283,7 @@ func TestOperationCorrelationDoesNotGrantAccessOrChangeResults(t *testing.T) {
 
 func TestChangeFeedArchiveWithoutExplicitSourceAndOtherUploadEntrypoints(t *testing.T) {
 	source, _, _ := createTrashFixture(t)
+	config.Auth.Key = t.Name()
 	if preview.GetService() == nil {
 		if err := preview.StartPreviewGenerator(1, t.TempDir()); err != nil {
 			t.Fatal(err)
@@ -375,5 +386,111 @@ func TestChangeFeedVisibilityTracksScopeAndDoesNotExposeExcludedDirectories(t *t
 	t.Setenv("FILEBROWSER_KNOWLEDGE_READER", "")
 	if code, _ := callTrash(t, reader, fileChangesHandler, "GET", "/api/changes?source=source1&root=/public&head=true", "", nil); code != 403 {
 		t.Fatal(code)
+	}
+}
+
+func TestBackupActivityDoesNotReportRemovalOfTheCurrentPath(t *testing.T) {
+	for _, scenario := range []string{"manual", "retention", "restore", "recycle-retention", "recycle-restore"} {
+		t.Run(scenario, func(t *testing.T) {
+			action, recycled := strings.CutPrefix(scenario, "recycle-")
+			root, user, id := createTrashFixture(t)
+			user.Permissions.Admin = true
+			name := "public/sample.txt"
+			s, err := trash.Open(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry := trash.Item{OperationID: id, Source: "source1", OriginalPath: name, Actor: user.Username, ActorID: user.ID}
+			if recycled {
+				_, err = s.Trash(entry)
+			} else if before, statErr := os.Stat(filepath.Join(root, name)); statErr != nil {
+				err = statErr
+			} else {
+				err = s.PreserveReplacement(entry, before)
+			}
+			if err == nil {
+				_, err = s.SetRetentionPolicy(true, 1, time.Now())
+			}
+			s.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(filepath.Join(root, name), []byte("current"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			want := auditdb.ActionFilePurge
+			switch action {
+			case "manual":
+				_, err = purgeTrashItem(indexing.GetIndex("source1"), "", &requestContext{user: user}, id)
+			case "retention":
+				err = cleanTrashSource(context.Background(), root, time.Now().Add(48*time.Hour))
+			case "restore":
+				want = auditdb.ActionFileRestore
+				req := trashRequest{Source: "source1", Path: "/public/old.txt", RestoreOperationID: "restore-prior-copy"}
+				if code, msg := callTrash(t, user, trashRestoreHandler, "POST", "/api/trash/"+id+"/restore", id, req); code != 200 {
+					t.Fatal(code, msg)
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := store.Audit.Changes(context.Background(), 0, 100)
+			if err != nil || len(raw.Events) != 1 || raw.Events[0].Action != want || raw.Events[0].Path != "/"+name || raw.Events[0].Result != auditdb.ResultSuccess {
+				t.Fatal("backup lifecycle must still be audited", err)
+			}
+			code, body := callTrash(t, user, fileChangesHandler, "GET", "/api/changes?source=source1&root=/public&after=0", "", nil)
+			var page struct {
+				Items  []visibleChange
+				Cursor uint64
+			}
+			if code != 200 || json.Unmarshal([]byte(body), &page) != nil || page.Cursor != raw.Cursor {
+				t.Fatal(code, body)
+			}
+			if action == "restore" {
+				if len(page.Items) != 1 || page.Items[0].Target != "/public/old.txt" || page.Items[0].Path != "" {
+					t.Fatal(body)
+				}
+			} else if len(page.Items) != 0 {
+				t.Fatal(body)
+			}
+			requireBytes(t, filepath.Join(root, name), "current")
+		})
+	}
+}
+
+func TestHiddenDirectoryMembersStayRecoverableOutsideMaterialChanges(t *testing.T) {
+	root, user, id := createTrashFixture(t)
+	user.Permissions.Admin = true
+	dir := filepath.Join(root, "public", "old")
+	if e := os.MkdirAll(filepath.Join(dir, ".hidden"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	for _, child := range []string{".DS_Store", ".hidden/notes", "visible.txt"} {
+		if e := os.WriteFile(filepath.Join(dir, child), []byte("example"), 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	// Assign deterministic timestamps to freshly created fixture directories.
+	for _, dirName := range []string{filepath.Join(dir, ".hidden"), dir} {
+		stamp := time.Unix(1700000000, 0)
+		if e := os.Chtimes(dirName, stamp, stamp); e != nil {
+			t.Fatal(e)
+		}
+	}
+	request := directoryTrashRequest{Source: "source1", Path: "/public/old", OperationID: id, Snapshot: previewFolder(t, user, "/public/old")}
+	if code, body := callTrash(t, user, directoryTrashPost, "POST", "/api/trash/directories", "", request); code != 200 {
+		t.Fatal(code, body)
+	}
+	code, body := callTrash(t, user, fileChangesHandler, "GET", "/api/changes?source=source1&root=/public&after=0", "", nil)
+	var page struct {
+		Items  []visibleChange
+		Cursor uint64
+	}
+	if code != 200 || json.Unmarshal([]byte(body), &page) != nil || page.Cursor != 5 || len(page.Items) != 2 || strings.Contains(body, ".DS_Store") || strings.Contains(body, ".hidden") || !strings.Contains(body, "visible.txt") {
+		t.Fatalf("material changes %d %s", code, body)
+	}
+	code, body = callTrash(t, user, trashListHandler, "GET", "/api/trash?source=source1", "", nil)
+	if code != 200 || !strings.Contains(body, ".DS_Store") || !strings.Contains(body, ".hidden") {
+		t.Fatal("hidden files not recoverable")
 	}
 }

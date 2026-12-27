@@ -25,7 +25,7 @@
         </select>
 
         <!-- Formatted display of selected value -->
-        <div class="searchContext">{{ $t("search.searchContext", { context: getContext }) }}</div>
+        <div class="searchContext">{{ $t("search.searchContext", { context: scopeLabel }) }}</div>
       </div>
 
       <div id="result-list">
@@ -100,6 +100,7 @@
             help
           </i>
         </div>
+        <p v-if="truncated && !isRunning" role="status">{{ $t('search.truncated', { count: results.length }) }}</p>
         <!-- List of search results -->
         <ul v-show="results.length > 0">
           <li v-for="(s, k) in results" :key="k" class="search-entry clickable"
@@ -139,6 +140,7 @@ import router from "@/router";
 import { getters, mutations, state } from "@/store";
 import { url } from "@/utils/";
 import { globalVars } from "@/utils/constants";
+import { searchableTerm } from "@/utils/searchTerm";
 import { getHumanReadableFilesize } from "@/utils/filesizes";
 import { utcStartOfDaySecondsFromDateInput } from "@/utils/moment";
 import ButtonGroup from "./ButtonGroup.vue";
@@ -186,6 +188,8 @@ export default {
       ],
       value: "",
       ongoing: 0,
+      sequence: 0,
+      truncated: false,
       results: [],
       reload: false,
       scrollable: null,
@@ -335,6 +339,10 @@ export default {
     isSearchingMultipleSources() {
       return this.selectedSource === "__all__" || (this.selectedSource === "" && this.multipleSources);
     },
+    scopeLabel() {
+      if (this.isSearchingMultipleSources) return this.$t('search.allScopes');
+      return `${this.selectedSource || state.sources.current} · ${this.getContext}`;
+    },
     getContext() {
       // If searching all sources (explicitly or by default), always use root context
       if (this.selectedSource === "__all__" || (this.selectedSource === "" && this.multipleSources)) {
@@ -432,6 +440,8 @@ export default {
     },
     /** Clear query state whenever the overlay opens (open paths do not always call close()). */
     resetSearchOnOpen() {
+      this.sequence++;
+      this.truncated = false;
       this.value = "";
       this.results = [];
       this.ongoing = 0;
@@ -440,6 +450,7 @@ export default {
       });
     },
     close(event) {
+      this.sequence++;
       this.value = "";
       event.stopPropagation();
       mutations.setSearch(false);
@@ -480,11 +491,15 @@ export default {
       this.isTypeSelectDisabled = false;
     },
     async submit(event) {
+      if (event?.isComposing) return;
+      const seq = ++this.sequence;
+      this.ongoing = 0;
+      this.truncated = false;
       this.results = [];
       if (event !== undefined) {
         event.preventDefault();
       }
-      if (this.value === "" || this.value.length < globalVars.minSearchLength) {
+      if (!searchableTerm(this.value, globalVars.minSearchLength)) {
         this.noneMessage = this.$t("search.notEnoughCharacters", { minSearchLength: globalVars.minSearchLength });
         return;
       }
@@ -522,17 +537,19 @@ export default {
       // Only pass scope if searching a single source
       const scope = sourcesToSearch.length === 1 ? this.getContext : null;
       
-      this.results = await toolsApi.search(
-        scope,
-        sourcesToSearch,
-        searchTypesFull + this.value,
-        false,
-        dateParams
-      );
-
-      this.ongoing--;
-      if (this.results.length === 0 && this.ongoing === 0) {
-        this.noneMessage = this.$t("search.noResults");
+      try {
+        let truncated = false;
+        const results = await toolsApi.search(scope, sourcesToSearch, searchTypesFull + this.value, false, {
+          ...dateParams, onLimit: limited => { truncated = limited; },
+        });
+        if (seq !== this.sequence) return;
+        this.results = results;
+        this.truncated = truncated;
+        if (!results.length) this.noneMessage = this.$t("search.noResults");
+      } catch {
+        if (seq === this.sequence) this.noneMessage = this.$t('search.unavailable');
+      } finally {
+        if (seq === this.sequence) this.ongoing = 0;
       }
     },
     showHelpTooltip(event) {

@@ -525,6 +525,7 @@ export default {
       this.currentPrompt = null;
     },
     showDeletePrompt() {
+      if (getters.isShare() || !state.user?.permissions?.delete) return;
       const item = state.req;
       const previewUrl = item.hasPreview
         ? resourcesApi.getPreviewURL(item.source, item.path, item.modified)

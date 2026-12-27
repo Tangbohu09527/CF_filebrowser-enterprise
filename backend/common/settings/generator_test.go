@@ -2,6 +2,7 @@ package settings
 
 import (
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -26,7 +27,7 @@ type TestNested struct {
 
 // Helper to create test source files for comment parsing
 func createTestSourceFile(t *testing.T, content string) (string, func()) {
-	tmpFile, err := os.CreateTemp("", "test_*.go")
+	tmpFile, err := os.CreateTemp(t.TempDir(), "test_*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +64,7 @@ type Auth struct {
 `
 	tmpFile, cleanup := createTestSourceFile(t, sourceContent)
 	defer cleanup()
-	sourcePath := tmpFile[:strings.LastIndex(tmpFile, "/")]
+	sourcePath := filepath.Dir(tmpFile)
 
 	// Create real Settings with string values to test quoting
 	settings := &Settings{
@@ -206,7 +207,7 @@ type UserDefaults struct {
 `
 	tmpFile, cleanup := createTestSourceFile(t, sourceContent)
 	defer cleanup()
-	sourcePath := tmpFile[:strings.LastIndex(tmpFile, "/")]
+	sourcePath := filepath.Dir(tmpFile)
 
 	// Create a config with both default and non-default values
 	trueVal := true

@@ -11,11 +11,31 @@ import (
 // Publish verifies the complete input in the destination directory. Even if
 // another writer wins the name between preview and commit, its bytes survive.
 func Publish(root *os.Root, target string, data io.Reader, want string, mode os.FileMode, check func() error) error {
+	return Create(root, target, mode, func(file io.Writer) error {
+		hash := sha256.New()
+		if _, err := io.Copy(io.MultiWriter(file, hash), data); err != nil {
+			return err
+		}
+		if hex.EncodeToString(hash.Sum(nil)) != want {
+			return ErrChanged
+		}
+		return nil
+	}, check)
+}
+
+// Create stages a complete, synced file beside its destination. The preflight
+// check saves work; MoveNoReplace is the authoritative collision check.
+func Create(root *os.Root, target string, mode os.FileMode, write func(io.Writer) error, check func() error) error {
 	parent, name, err := Parent(root, target)
 	if err != nil {
 		return err
 	}
 	defer parent.Close()
+	if _, statErr := parent.Lstat(name); statErr == nil {
+		return os.ErrExist
+	} else if !os.IsNotExist(statErr) {
+		return statErr
+	}
 	var id [16]byte
 	if _, err = rand.Read(id[:]); err != nil {
 		return err
@@ -26,11 +46,7 @@ func Publish(root *os.Root, target string, data io.Reader, want string, mode os.
 		return err
 	}
 	defer parent.Remove(temp) //nolint:errcheck
-	hash := sha256.New()
-	_, err = io.Copy(io.MultiWriter(file, hash), data)
-	if err == nil && hex.EncodeToString(hash.Sum(nil)) != want {
-		err = ErrChanged
-	}
+	err = write(file)
 	if err == nil {
 		err = file.Sync()
 	}

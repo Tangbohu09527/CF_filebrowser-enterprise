@@ -635,9 +635,9 @@ export default {
           mutations.closeTopPrompt();
           mutations.setReload(true);
         } catch (error) {
-          // Close the prompt and let error handling continue
           mutations.closeTopPrompt();
-          throw error;
+          mutations.setReload(true);
+          notify.showError(error.message || this.$t("prompts.moveFailed"));
         }
       };
 

@@ -43,6 +43,12 @@ var (
 func StartHttp(ctx context.Context, storage *bolt.BoltStore, shutdownComplete chan struct{}) {
 	store = storage
 	config = &settings.Config
+	// No request can still be extracting before the first listener starts.
+	for _, source := range config.Server.SourceMap {
+		if cleanupErr := cleanupInterruptedExtractions(source); cleanupErr != nil {
+			logger.Warning("Could not finish cleaning interrupted archive staging. Retaining its receipt.")
+		}
+	}
 	var err error
 	// Start pprof server in a separate goroutine
 	if settings.Env.IsDevMode {

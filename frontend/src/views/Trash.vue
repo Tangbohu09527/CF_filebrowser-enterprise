@@ -23,6 +23,14 @@
       <label class="trash-query">{{ $t('general.search') }}
         <input v-model="query" :placeholder="$t('trash.searchHint')" :disabled="busy" />
       </label>
+      <label>{{ $t('general.status') }}
+        <select v-model="filter" :disabled="busy" @change="changeSource">
+          <option value="trashed">{{ $t('trash.onlyAvailable') }}</option>
+          <option value="restored">{{ $t('trash.restored') }}</option>
+          <option value="issues">{{ $t('trash.issues') }}</option>
+          <option value="">{{ $t('trash.allRecords') }}</option>
+        </select>
+      </label>
       <label>{{ $t('trash.sortBy') }}
         <select v-model="sort" :disabled="busy" @change="refresh(0)">
           <option value="">{{ $t('trash.newestFirst') }}</option>
@@ -49,6 +57,12 @@
         <p>{{ $t('trash.retentionHint') }}</p>
       </form>
     </details>
+    <div v-if="canRestore && eligibleItems.length" class="trash-actions">
+      <button type="button" class="button" :disabled="busy || !checked.length" @click="openRestoreBatch">
+        {{ $t('trash.restoreSelected', { count: checked.length }) }}
+      </button>
+      <span>{{ $t('trash.selectPage') }}</span>
+    </div>
     <div v-if="summary?.can_purge" class="trash-actions">
       <button type="button" class="button button--flat button--red" :disabled="busy || !checked.length" @click="openPurge(false)">
         {{ $t('trash.purgeSelected') }}
@@ -57,7 +71,15 @@
         {{ $t('trash.purgeSource') }}
       </button>
     </div>
-    <p v-if="message" role="status" class="trash-message">{{ message }}</p>
+    <p v-if="message && !selected" role="status" class="trash-message">{{ message }}</p>
+    <ul v-if="restoreIssues.length" class="trash-purge-issues">
+      <li v-for="issue in restoreIssues" :key="issue.item.operation_id">
+        <strong>{{ issue.item.path }}</strong> {{ issue.reason }}
+        <button class="button button--flat" type="button" :disabled="busy" @click="selectRestore(issue.item)">
+          {{ issue.unknown ? $t('trash.checkOperation') : $t('trash.restore') }}
+        </button>
+      </li>
+    </ul>
     <ul v-if="purgeIssues.length" class="trash-purge-issues">
       <li v-for="item in purgeIssues" :key="item.operation_id">
         <strong>{{ item.name }}</strong> {{ purgeIssueLabel(item) }}
@@ -69,7 +91,7 @@
       <table>
         <thead>
           <tr>
-            <th v-if="summary?.can_purge" class="trash-select">
+            <th v-if="summary?.can_purge || canRestore" class="trash-select">
               <input v-if="eligibleItems.length" type="checkbox" :aria-label="$t('trash.selectPage')"
                 :checked="allSelected" :indeterminate="checked.length > 0 && !allSelected"
                 :disabled="busy" @change="selectPage($event.target.checked)" />
@@ -83,7 +105,7 @@
         </thead>
         <tbody>
           <tr v-for="item in items" :key="item.operation_id">
-            <td v-if="summary?.can_purge">
+            <td v-if="summary?.can_purge || canRestore">
               <input v-if="item.state === 'trashed'" v-model="checked" type="checkbox" :value="item.operation_id"
                 :aria-label="$t('trash.selectFile', { name: item.name })" :disabled="busy" />
             </td>
@@ -103,16 +125,35 @@
         </tbody>
       </table>
     </div>
-    <form v-if="selected" class="trash-restore card" @submit.prevent="restore">
+    <form v-if="selected" ref="restoreForm" class="trash-restore card" @submit.prevent="restore">
       <h2>{{ $t('trash.restoreFile', { name: selected.name }) }}</h2>
-      <p>{{ $t('trash.restoreHint') }}</p>
-      <label>{{ $t('trash.destination') }}<input v-model="destination" required :disabled="busy || uncertain" /></label>
+      <p>{{ selected.original_only ? $t('trash.originalOnly') : $t('trash.restoreHint') }}</p>
+      <p v-if="message" role="status" class="trash-message">{{ message }}</p>
+      <p v-if="!selected.original_only && !busy && !uncertain">{{ $t('trash.chooseFolder') }}</p>
+      <PathPickerButton v-if="!selected.original_only && !busy && !uncertain" :source="source" path="/"
+        :hide-destination-source="true" :aria-label="$t('trash.chooseFolder')" :list-title="$t('trash.chooseFolder')"
+        @update:path="chooseFolder" />
+      <label>{{ $t('trash.destination') }}<input ref="destinationField" v-model="destination" required
+        :readonly="selected.original_only" :disabled="busy || uncertain" /></label>
       <div class="trash-actions">
         <button type="submit" class="button" :disabled="busy || uncertain">{{ $t('general.confirm') }}</button>
         <button v-if="uncertain" type="button" class="button" :disabled="busy" @click="check(selected)">{{ $t('trash.checkOperation') }}</button>
         <button type="button" class="button" :disabled="busy" @click="selected = null">{{ $t('general.close') }}</button>
       </div>
     </form>
+    <dialog ref="restoreDialog" class="trash-purge-dialog" @cancel="cancelIfBusy">
+      <form @submit.prevent="restoreBatch">
+        <h2>{{ $t('trash.restoreSelected', { count: restoring.length }) }}</h2>
+        <p>{{ $t('trash.batchHint') }}</p>
+        <ul class="restore-paths">
+          <li v-for="item in restoring" :key="item.operation_id">{{ item.path }}</li>
+        </ul>
+        <div class="trash-actions">
+          <button class="button button--flat" type="button" :disabled="busy" @click="restoreDialog.close()">{{ $t('general.cancel') }}</button>
+          <button class="button" type="submit" :disabled="busy">{{ $t('general.confirm') }}</button>
+        </div>
+      </form>
+    </dialog>
     <dialog ref="purgeDialog" class="trash-purge-dialog" aria-labelledby="trash-purge-title" @cancel="cancelIfBusy" @close="purgeSelection = null">
       <form v-if="purgeSelection" @submit.prevent="confirmPurge">
         <h2 id="trash-purge-title">{{ purgeSelection.entireSource ? $t('trash.purgeSource') : $t('trash.purgeSelected') }}</h2>
@@ -143,9 +184,9 @@
 import { computed, nextTick, onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { state } from '@/store';
-import { getTrash, listTrash, previewTrashPurge, purgeTrash, restoreTrash, setTrashRetention } from '@/api/trash';
+import { checkedRestore, getTrash, listTrash, pendingRestore, previewTrashPurge, purgeTrash, setTrashRetention } from '@/api/trash';
 import { getHumanReadableFilesize } from '@/utils/filesizes';
-import { randomUuid } from '@/utils/randomUuid';
+import PathPickerButton from '@/components/files/PathPickerButton.vue';
 
 const { t } = useI18n();
 const sources = computed(() => (state.user?.scopes || []).map(scope => scope.name));
@@ -172,7 +213,12 @@ const eligibleItems = computed(() => items.value.filter(item => item.state === '
 const allSelected = computed(() => eligibleItems.value.length > 0 && checked.value.length === eligibleItems.value.length);
 const unchangedRetention = computed(() => retentionEnabled.value === summary.value?.retention?.enabled &&
   Number(retentionDays.value) === summary.value.retention.days);
-let restoreId = '';
+const filter = ref('trashed');
+const restoreForm = ref(null);
+const destinationField = ref(null);
+const restoreDialog = ref(null);
+const restoring = ref([]);
+const restoreIssues = ref([]);
 
 function statusLabel(status) {
   const labels = {
@@ -219,7 +265,11 @@ async function refresh(nextOffset = offset.value) {
   if (!source.value) return;
   busy.value = true;
   try {
-    const result = await listTrash(source.value, query.value, nextOffset, sort.value);
+    let result = await listTrash(source.value, query.value, nextOffset, sort.value, filter.value);
+    if (nextOffset > 0 && !result.items.length && result.total > 0) {
+      nextOffset = Math.floor((result.total - 1) / 50) * 50;
+      result = await listTrash(source.value, query.value, nextOffset, sort.value, filter.value);
+    }
     items.value = result.items;
     total.value = result.total;
     offset.value = Math.min(nextOffset, result.total);
@@ -240,7 +290,8 @@ async function refresh(nextOffset = offset.value) {
 
 function changeSource() {
   selected.value = null;
-  restoreId = '';
+  restoreIssues.value = [];
+  restoring.value = [];
   uncertain.value = false;
   summary.value = null;
   items.value = [];
@@ -339,35 +390,86 @@ async function confirmPurge() {
 }
 
 function selectRestore(item) {
+  const pending = pendingRestore(item);
   selected.value = item;
-  destination.value = item.path;
-  restoreId = '';
-  uncertain.value = false;
+  destination.value = pending?.path || item.path;
+  uncertain.value = Boolean(pending);
+  message.value = pending ? t('trash.unknownResult') : '';
+  nextTick(() => restoreForm.value?.scrollIntoView?.({ block: 'nearest' }));
+}
+
+function chooseFolder(path) {
+  if (!selected.value || selected.value.original_only || uncertain.value || busy.value) return;
+  const name = destination.value.split('/').pop() || selected.value.name;
+  destination.value = `${path.replace(/\/+$/, '')}/${name}`;
   message.value = '';
 }
 
+function restoreMessage(outcome) {
+  if (outcome.state === 'conflict') return t('trash.restoreConflict');
+  if (outcome.state === 'unknown') return t('trash.unknownResult');
+  if (outcome.state === 'restored') return t('trash.restored');
+  return outcome.message || t('trash.restoreFailed');
+}
+
 async function check(item) {
+  if (selected.value?.operation_id === item.operation_id && uncertain.value) return restore(true);
   busy.value = true;
   try {
     const result = await getTrash(source.value, item.operation_id);
     message.value = statusLabel(result.state);
-    uncertain.value = result.state.startsWith('pending_') || result.state === 'manual_reconciliation';
-    if (!uncertain.value) { selected.value = null; restoreId = ''; }
   } catch (error) { message.value = error.message; }
   finally { busy.value = false; }
   await refresh();
 }
 
-async function restore() {
-  if (busy.value || uncertain.value || !selected.value) return;
+async function restore(checkOnly = false) {
+  if (busy.value || (uncertain.value && checkOnly !== true) || !selected.value) return;
   busy.value = true;
   try {
-    restoreId ||= randomUuid();
-    const result = await restoreTrash(source.value, selected.value.operation_id, destination.value, restoreId);
-    if (result.state !== 'restored') { uncertain.value = true; message.value = t('trash.unknownResult'); }
-    else { selected.value = null; message.value = t('trash.restored'); }
-  } catch (error) { uncertain.value = true; message.value = error.status === 409 ? t('trash.restoreConflict') : t('trash.unknownResult'); }
-  finally { busy.value = false; }
+    const item = selected.value;
+    const outcome = await checkedRestore(item, destination.value, checkOnly === true);
+    message.value = restoreMessage(outcome);
+    uncertain.value = outcome.state === 'unknown';
+    if (outcome.state === 'restored') {
+      selected.value = null;
+      restoreIssues.value = restoreIssues.value.filter(issue => issue.item.operation_id !== item.operation_id);
+    }
+  } catch {
+    uncertain.value = true;
+    message.value = t('trash.unknownResult');
+  } finally { busy.value = false; }
+  await refresh();
+  if (selected.value && !uncertain.value) destinationField.value?.focus();
+}
+
+function openRestoreBatch() {
+  if (busy.value || !canRestore.value) return;
+  restoring.value = eligibleItems.value.filter(item => checked.value.includes(item.operation_id));
+  if (!restoring.value.length) return;
+  selected.value = null;
+  restoreDialog.value.showModal();
+}
+
+async function restoreBatch() {
+  if (busy.value || !canRestore.value || !restoring.value.length) return;
+  busy.value = true;
+  restoreIssues.value = [];
+  let count = 0;
+  try {
+    for (const item of restoring.value) {
+      const outcome = await checkedRestore(item, item.path);
+      if (outcome.state === 'restored') count++;
+      else restoreIssues.value.push({ item, reason: restoreMessage(outcome), unknown: outcome.state === 'unknown' });
+    }
+    message.value = t('trash.batchResult', { count, other: restoreIssues.value.length });
+  } catch {
+    message.value = t('trash.unknownResult');
+  } finally {
+    restoreDialog.value.close();
+    restoring.value = [];
+    busy.value = false;
+  }
   await refresh();
 }
 
@@ -390,7 +492,9 @@ td, th { padding: .8rem; border-bottom: 1px solid var(--border-color, #888); ver
 .trash-file { min-width: 14rem; overflow-wrap: anywhere; }
 small { display: block; opacity: .75; margin: .4rem 0; }
 code { overflow-wrap: anywhere; font-size: .8em; }
-.trash-restore { padding: 1.2rem; }
+.trash-restore { padding: 1.2rem; overflow-wrap: anywhere; }
+.trash-restore :deep(.unified-path-picker) { margin: .7rem 0; }
+.restore-paths { max-height: 35vh; overflow: auto; overflow-wrap: anywhere; }
 .trash-message { padding: .8rem; border-inline-start: 3px solid currentColor; overflow-wrap: anywhere; }
 .trash-purge-issues { overflow-wrap: anywhere; }
 .trash-purge-dialog {

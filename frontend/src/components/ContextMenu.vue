@@ -409,7 +409,7 @@ export default {
       return cv === "markdownViewer" && this.permissions.modify;
     },
     showDelete() {
-      if (this.showLimitedOptions) return false;
+      if (this.showLimitedOptions || this.isShare) return false;
       if (this.selectedCount === 0) {
         return false;
       }

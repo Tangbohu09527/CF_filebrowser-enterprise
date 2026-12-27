@@ -17,7 +17,6 @@ import (
 	"github.com/gtsteffaniak/filebrowser/backend/auth"
 	"github.com/gtsteffaniak/filebrowser/backend/common/errors"
 	"github.com/gtsteffaniak/filebrowser/backend/common/settings"
-	"github.com/gtsteffaniak/filebrowser/backend/common/utils"
 	"github.com/gtsteffaniak/filebrowser/backend/database/share"
 	"github.com/gtsteffaniak/filebrowser/backend/database/storage"
 	"github.com/gtsteffaniak/filebrowser/backend/database/users"
@@ -241,15 +240,19 @@ func loginHandler(w http.ResponseWriter, r *http.Request, d *requestContext) (in
 
 // logoutHandler handles user logout
 // @Summary User Logout
-// @Description Returns a logout URL for the frontend to redirect to.
+// @Description Revoke this web session and all of its renewals, clear the browser cookie, and return a logout URL.
 // @Tags Auth
 // @Produce json
 // @Param auth query string false "JWT token"
 // @Success 200 {object} map[string]string "{"logoutUrl": "http://..."}"
+// @Failure 503 {object} map[string]string "Logout could not be confirmed"
 // @Router /api/auth/logout [post]
 func logoutHandler(w http.ResponseWriter, r *http.Request, d *requestContext) (int, error) {
-	if err := auth.RevokeApiToken(store.Access, d.token); err != nil {
-		logger.Errorf("Failed to revoke token on logout: %v", err)
+	var revokeErr error
+	if d.webSession != "" {
+		revokeErr = auth.RevokeApiToken(store.Access, "web:"+d.webSession)
+	} else if d.token != "" {
+		revokeErr = auth.RevokeApiToken(store.Access, d.token)
 	}
 
 	// Clear the authentication cookie by setting it to expire in the past
@@ -269,6 +272,9 @@ func logoutHandler(w http.ResponseWriter, r *http.Request, d *requestContext) (i
 	}
 	http.SetCookie(w, cookie)
 
+	if revokeErr != nil {
+		return http.StatusServiceUnavailable, fmt.Errorf("could not confirm logout")
+	}
 	logoutUrl := fmt.Sprintf("%vlogin", config.Server.BaseURL) // Default fallback
 	if d.user != nil && d.user.LoginMethod == users.LoginMethodProxy {
 		proxyRedirectUrl := config.Auth.Methods.ProxyAuth.LogoutRedirectUrl
@@ -353,34 +359,32 @@ func signupHandler(w http.ResponseWriter, r *http.Request, d *requestContext) (i
 
 // renewHandler refreshes the authentication token for a logged-in user.
 // @Summary Renew authentication token
-// @Description Refresh the authentication token for a logged-in user.
+// @Description Renew a live browser session after user activity. Dedicated API tokens cannot be renewed here.
 // @Tags Auth
-// @Accept json
-// @Produce json
+// @Produce plain
 // @Success 200 {string} string "New JWT token generated"
 // @Failure 401 {object} map[string]string "Unauthorized - invalid token"
-// @Failure 500 {object} map[string]string "Internal server error"
+// @Failure 403 {object} map[string]string "Browser session required"
 // @Router /api/auth/renew [post]
 func renewHandler(w http.ResponseWriter, r *http.Request, d *requestContext) (int, error) {
-	// check if x-auth header is present and token is
-	return printToken(w, r, d.user)
+	if d.webSession == "" {
+		return http.StatusForbidden, errors.ErrUnauthorized
+	}
+	return printWebSession(w, r, d.user, d.webSession)
 }
 
 func printToken(w http.ResponseWriter, r *http.Request, user *users.User) (int, error) {
+	return printWebSession(w, r, user, "")
+}
+
+func printWebSession(w http.ResponseWriter, r *http.Request, user *users.User, session string) (int, error) {
 	expires := time.Hour * time.Duration(config.Auth.TokenExpirationHours)
-	tokenString, _, err := auth.MakeSignedTokenAPI(user, "WEB_TOKEN_"+utils.InsecureRandomIdentifier(4), expires, user.Permissions, false)
+	tokenString, claim, err := auth.SignWebSession(user, expires, session)
 	if err != nil {
-		if strings.Contains(err.Error(), "key already exists with same name") {
-			return http.StatusConflict, err
-		}
-		return 401, errors.ErrUnauthorized
+		return http.StatusUnauthorized, errors.ErrUnauthorized
 	}
-
-	// Add 30 minutes buffer so expired token doesn't get automatically deleted by the browser
-	// This allows backend to identify expired sessions and provide better user feedback
-	expiresTime := time.Now().Add(expires).Add(time.Minute * 30)
-
-	setSessionCookie(w, r, tokenString, expiresTime)
+	w.Header().Set("Cache-Control", "no-store")
+	setSessionCookie(w, r, tokenString, claim.RegisteredClaims.ExpiresAt.Time)
 
 	// Still return token in body for backward compatibility and state management
 	w.Header().Set("Content-Type", "text/plain")

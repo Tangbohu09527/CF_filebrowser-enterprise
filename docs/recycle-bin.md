@@ -4,9 +4,10 @@ This change is based on `4750a97cfdf5bd067e04b6b36bf9616f5ada836d`.
 It adds an explicit single-file recycle API and makes the ordinary Web delete
 confirmation use it. Existing `DELETE /api/resources` and public DELETE contracts
 remain available to existing API consumers. Web shares refuse recycling until
-the caller opens the file through an authenticated Source. Directory recycling
-is deliberately rejected, including mixed batches; successful files are reported
-individually and are not sent again when retrying the failed batch members.
+the caller opens the file through an authenticated Source. Single-file recycle
+still rejects directories. A separate administrator confirmation handles
+directories synchronously with the same per-file journal. See [safe file
+operations](FILE_SAFETY.md).
 
 ## API
 
@@ -27,8 +28,11 @@ permanent DELETE, purging or changing retention.
 | --- | --- | --- |
 | `POST /api/trash` | JSON `{source,path,operation_id}` | Durable plain item |
 | `GET /api/trash/{operation_id}` | `source` | Current item and reconciliation result |
-| `GET /api/trash` | `source`, optional `query`, `offset`, `limit` (1–200; default 50) | `{items,total}`, newest first, including restored records |
-| `POST /api/trash/{operation_id}/restore` | JSON `{source,path,restore_operation_id}` | Item plus `restore_attempt` |
+| `GET /api/trash` | `source`, optional `state` (trashed, restored or issues), `query`, `offset`, `limit` (1–200; default 50) | `{items,total}`, newest first, including restored records |
+| `GET /api/trash/directories/preview` | `source` and `path` | File and folder counts, bytes and snapshot |
+| `POST /api/trash/directories` | JSON `{source,path,operation_id,snapshot}` | Receipt with moved file count, removed directory count and outcome |
+| `GET /api/trash/directories/{operation_id}` | `source` | Receipt only, no replay |
+| `POST /api/trash/{operation_id}/restore` | JSON `{source,path,restore_operation_id,create_parents?}` | Item plus `restore_attempt` |
 | `GET /api/trash/{operation_id}` | `source`, `restore_operation_id` | Item plus the specified historical `restore_attempt` |
 | `GET /api/trash/purge/preview` | `source`, optional `offset` and `limit` | Authorized purge candidates, count, bytes and ordered-ID snapshot |
 | `POST /api/trash/purge` | JSON `{source,operation_ids}`, up to 50 IDs | Per-item purge result |
@@ -49,9 +53,39 @@ the client may use a **new** restore ID. Reusing an earlier ID never executes a
 new move, even after later attempts, and changing its target returns 409.
 
 An existing destination returns 409 and a durable `failed/target_exists` restore
-attempt. Parents must already exist; restore cannot create directories or
-overwrite files. The Web restore dialog defaults to the original path and lets
-the user explicitly select another authorized target.
+attempt. The Web UI checks the exact restore attempt, then allows a new ID
+and an edited target on this specific conflict. With `create_parents=true`,
+missing ordinary parent directories can be created under the caller's existing
+scope when each is allowed. Without that flag parents must already exist.
+Managed WeChat originals remain locked to their original path and hash. The
+batch UI requests one restore at a time, leaving conflicts for individual review.
+
+The directory preview and commit both check effective Admin, Browse and Delete,
+source writability, scopes and all member access. No root, nested Source,
+protected workspace, recycle storage or symlink is accepted. Files are hashed
+and the snapshot must match before commit. On a failure, processing stops and
+a partial or unknown receipt is retained. Review remaining entries before a
+new explicit preview. Empty directory removal uses rmdir semantics only.
+No empty-directory history is created. A folder receipt never starts background
+work. Under the Source lock an interrupted receipt is reconciled from matching
+child journals and the presence of the directory. This does not replay the
+deletion. A partial completion needs a new preview. The preview and confirmation
+each read the bytes once. The single-file move reuses the confirmation digest
+and checks file identity, length and modification time before and after the move.
+
+A confirmed directory recycle first revokes the folder's links and the links
+below it. Unrelated roots and similarly named folders are unaffected. Old links
+remain revoked on partial failure or restore. A replay only reads the original
+receipt. An ordinary enterprise folder named Originals is not a WeChat source.
+
+The material change feed omits hidden path components and all purges.
+An alternate-path restore or restored backup reports only the actual target.
+The full audit retains the original path, recycle ID and action. The overwrite
+flag on a restore or purge identifies a replacement backup from the journal.
+
+The Web default is the restorable file list. Listing enumerates journal IDs
+and checks current access. Reuse of bounded decoded metadata requires the same
+physical record, timestamp and size. All mutations read the journal directly.
 
 HTTP 400 indicates unsupported/invalid input, 403 current authorization denial,
 404 an absent operation/path, 409 a conflict, and 503 an unknown outcome that
@@ -102,7 +136,7 @@ requires Create at the current target and access to the original item. Ordinary
 users can act only on their own items; admins still need Source/Scope, operation
 permissions and AccessRules. The existing token/user permission intersection and
 revocations apply to every request. Roots, directories, symlinks and symlink
-parents are rejected by the new operation.
+parents are rejected by the single-file operation.
 
 The reserved directory, its descendants and resolved aliases are excluded from
 ordinary Access checks, indexing, listing, search, download, archive and writes.
@@ -116,7 +150,7 @@ POST, directory or chunk uploads. Public Source-root archives skip the reserved
 subtree while continuing to reject ordinary children denied by AccessRules.
 The exact name is reserved case-insensitively on all platforms, including Windows
 trailing-dot/space and ADS aliases. This intentionally also excludes user-created
-directories with that name. Existing general archive ACL behavior is unchanged.
+directories with that name. Server-side archive creation rejects an inaccessible member and never removes originals.
 
 ## Retention and permanent removal
 
@@ -153,8 +187,7 @@ share refusal, partial failure, retained unknown-operation IDs and reconciliatio
 
 The existing Playwright general file-actions test now exercises the original
 menu → recycle bin → same-name 409 → alternate-path restore, and checks the
-restored SHA-256 and unchanged occupant. Directory deletion is explicitly tested
-as refused. Existing no-auth and screenshot assertions use the new recycle text.
+restored SHA-256 and unchanged occupant. Directory deletion requires preview and separate confirmation. The suite also checks nested restores and absence of permanent DELETE. Existing no-auth and screenshot assertions use the new recycle text.
 These are extensions to the existing configuration, not a separate smoke suite.
 
 Commands (Makefile expansions where Make/Git Bash are unavailable on Windows):

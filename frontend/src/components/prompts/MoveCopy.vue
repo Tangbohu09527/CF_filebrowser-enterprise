@@ -74,7 +74,6 @@
 import { mutations, state, getters } from "@/store";
 import FileList from "../files/FileList.vue";
 import { resourcesApi } from "@/api";
-import buttons from "@/utils/buttons";
 import * as upload from "@/utils/upload";
 import { url } from "@/utils";
 import { notify } from "@/notify";
@@ -269,6 +268,7 @@ export default {
     },
     performOperation: async function (event) {
       event.preventDefault();
+      if (this.isLoading || !this.localItems.length) return;
       this.isLoading = true; // Show loading spinner
       try {
         // Ensure destination source is set
@@ -286,174 +286,62 @@ export default {
             toSource: this.destSource,
           };
         });
-        // Define the action function
-        const action = async (overwrite, rename) => {
-          buttons.loading(this.operation);
-          let result;
-          if (getters.isShare()) {
-            result = await resourcesApi.moveCopyPublic(state.shareInfo.hash, itemsToProcess, this.operation, overwrite, rename);
-          } else {
-            result = await resourcesApi.moveCopy(itemsToProcess, this.operation, overwrite, rename);
-          }
-          return result; // Return the result to check for failures
-        };
-        let conflict = false;
-        let dstResp = null;
-        if (getters.isShare()) {
-          dstResp = await resourcesApi.fetchFilesPublic(this.destPath, state.shareInfo?.hash);
-        } else {
-          dstResp = await resourcesApi.fetchFiles(this.destSource, this.destPath);
-        }
-        conflict = upload.checkConflict(itemsToProcess, dstResp.items);
-        let overwrite = false;
-        let rename = false;
-        let result = null;
-
-        if (conflict) {
-          this.isLoading = false;
-          // Check if any item is being copied/moved to itself
-          const isSameFile = itemsToProcess.some(item => {
-            const destPath = this.destPath.endsWith('/') ? this.destPath : `${this.destPath}/`;
-            const targetPath = destPath + item.name;
-            return item.from === targetPath && item.fromSource === this.destSource;
+        const destination = getters.isShare()
+          ? await resourcesApi.fetchFilesPublic(this.destPath, state.shareInfo?.hash)
+          : await resourcesApi.fetchFiles(this.destSource, this.destPath);
+        if (upload.checkConflict(itemsToProcess, destination.items)) {
+          mutations.showPrompt({
+            name: "replace-rename", pinned: true,
+            props: { isSameFile: itemsToProcess.some(item => item.from === item.to && item.fromSource === item.toSource) },
+            confirm: async (evt, option) => {
+              evt.preventDefault();
+              mutations.closeTopPrompt();
+              await this.transferItems(itemsToProcess, option === "overwrite", option === "rename");
+            },
           });
-
-          await new Promise((resolve, reject) => {
-            mutations.showPrompt({
-              name: "replace-rename",
-              pinned: true,
-              props: {
-                isSameFile: isSameFile,
-                operation: this.operation
-              },
-              confirm: async (event, option) => {
-                overwrite = option === "overwrite";
-                rename = option === "rename";
-                event.preventDefault();
-                try {
-                  this.isLoading = true;
-                  result = await action(overwrite, rename);
-                  resolve(); // Resolve the promise if action succeeds
-                } catch (e) {
-                  reject(e); // Reject the promise if an error occurs
-                } finally {
-                  this.isLoading = false;
-                }
-              },
-            });
-          });
-        } else {
-          // Await the action call for non-conflicting cases
-          result = await action(overwrite, rename);
-        }
-
-        // Check if there were any failures in the result
-        const hasFailures = result?.failed && result.failed.length > 0;
-        const hasSuccesses = result?.succeeded && result.succeeded.length > 0;
-
-        if (hasFailures && !hasSuccesses) {
-          // All operations failed - show error but DON'T close prompt
-          const errorMessage = result.failed[0]?.message || this.$t("prompts.operationFailed");
-          notify.showError(errorMessage);
           return;
-        } else if (hasFailures && hasSuccesses) {
-          // Partial failure - show warning and continue
-          const failedCount = result.failed.length;
-          const succeededCount = result.succeeded.length;
-          notify.showError(
-            this.$t("prompts.partialSuccess", { succeeded: succeededCount, failed: failedCount })
-          );
         }
-
-        // Determine if we should navigate (we can move items with fileTree context menu in previews)
-        const shouldNavigate = getters.isPreviewView() && this.operation === 'move';
-        let currentItemMoved = false;
-
-        if (shouldNavigate) {
-          currentItemMoved = this.localItems.some(item =>
-            item.from === state.req?.path && item.fromSource === state.req?.source
-          );
-        }
-
-        if (shouldNavigate && currentItemMoved) {
-          eventBus.emit('itemsMoved');
-          mutations.closeTopPrompt(); // close conflict prompt
-          mutations.closeTopPrompt(); // close moveCopy prompt
-
-          if (!hasFailures || hasSuccesses) {
-            notify.showSuccessToast(this.$t("prompts.moveSuccess"));
-          }
-
-          // Navigate next, previous or parent dir (like when deleting)
-          const next = state.navigation.nextItem;
-          const prev = state.navigation.previousItem;
-          if (next) {
-            url.goToItem(next.source, next.path, undefined, false, getters.isShare());
-          } else if (prev) {
-            url.goToItem(prev.source, prev.path, undefined, false, getters.isShare());
-          } else {
-            url.goToItem(state.req.source, url.removeLastDir(state.req.path), {}, false, getters.isShare());
-          }
+        await this.transferItems(itemsToProcess, false, false);
+      } catch (error) {
+        notify.showError(error.message || this.$t("prompts.operationFailed"));
+      } finally {
+        this.isLoading = false;
+      }
+    },
+    async transferItems(items, overwrite, rename) {
+      this.isLoading = true;
+      try {
+        if (getters.isShare()) {
+          await resourcesApi.moveCopyPublic(state.shareInfo.hash, items, this.operation, overwrite, rename);
         } else {
-
-          // Only close prompts and reload on success (or partial success)
+          await resourcesApi.moveCopy(items, this.operation, overwrite, rename);
+        }
+        mutations.closeTopPrompt();
+        if (getters.isPreviewView() && this.operation === "move" &&
+            items.some(item => item.from === state.req?.path && item.fromSource === state.req?.source)) {
+          eventBus.emit('itemsMoved');
+          notify.showSuccessToast(this.$t("prompts.moveSuccess"));
+          const next = state.navigation.nextItem || state.navigation.previousItem;
+          if (next) goToItem(next.source, next.path, undefined, false, getters.isShare());
+          else goToItem(state.req.source, url.removeLastDir(state.req.path), {}, false, getters.isShare());
+        } else {
           mutations.setReload(true);
-          mutations.closeTopPrompt(); // close conflict prompt
-          mutations.closeTopPrompt(); // close moveCopy prompt after conflict is resolved and file copied/moved
-          mutations.setSearch(false); // close search if open
-
-          // Only show success notification if there were no failures (or partial success was already shown)
-          if (!hasFailures || hasSuccesses) {
-            // Store destination info for the button action
-            const destSource = this.destSource;
-            const destPath = this.destPath;
-
-            // Show success notification with optional button to navigate to destination
-            // For shares, destSource might be null, but goToItem handles shares via state.shareInfo.hash
-            const buttonAction = () => {
-              if (destPath) {
-                goToItem(destSource || state.shareInfo?.hash, destPath, {}, false, getters.isShare());
-              }
-            };
-            const buttonProps = {
-              icon: "folder",
-              buttons: destPath ? [
-                {
-                  label: this.$t("buttons.goToItem"),
-                  primary: true,
-                  action: buttonAction
-                }
-              ] : undefined
-            };
-            if (this.operation === "move") {
-              notify.showSuccess(this.$t("prompts.moveSuccess"), buttonProps);
-            } else {
-              notify.showSuccess(this.$t("prompts.copySuccess"), buttonProps);
-            }
-          }
+          mutations.setSearch(false);
+          const destSource = this.destSource;
+          const destPath = this.destPath;
+          notify.showSuccess(this.operation === "move" ? this.$t("prompts.moveSuccess") : this.$t("prompts.copySuccess"), {
+            icon: "folder",
+            buttons: destPath ? [{
+              label: this.$t("buttons.goToItem"), primary: true,
+              action: () => goToItem(destSource || state.shareInfo?.hash, destPath, {}, false, getters.isShare())
+            }] : undefined,
+          });
         }
       } catch (error) {
-        // Handle errors thrown by the API (e.g., 500 errors)
-        // DON'T close the prompt on error - let user try again or cancel manually
-
-        // Try to extract error message from the error response
-        let errorMessage = null;
-
-        // Check if error has a response body with failed items
-        if (error?.failed && error.failed.length > 0 && error.failed[0]?.message) {
-          errorMessage = error.failed[0].message;
-        } else if (error?.message) {
-          errorMessage = error.message;
-        } else if (typeof error === 'string') {
-          errorMessage = error;
-        }
-
-        // Only use fallback if we couldn't extract a message
-        if (!errorMessage) {
-          errorMessage = this.$t("prompts.operationFailed");
-        }
-
-        notify.showError(errorMessage);
+        this.localItems = (error.retryIndexes || []).map(i => items[i]);
+        if (!this.localItems.length) mutations.closeTopPrompt();
+        mutations.setReload(true);
+        notify.showError(error.message || this.$t("prompts.operationFailed"));
       } finally {
         this.isLoading = false; // Hide loading spinner
       }

@@ -162,6 +162,7 @@
           <p>{{ $t("tools.advancedSearch.noResults") }}</p>
         </div>
         <div v-else class="advanced-search-listing-results">
+          <p v-if="limitedCount" role="status">{{ $t("search.truncated", { count: limitedCount }) }}</p>
           <ListingHeader class="advanced-search-inline-header" />
           <div class="advanced-search-inner no-select">
             <div
@@ -244,6 +245,7 @@ import { toolsApi } from "@/api";
 import router from "@/router";
 import { state, getters, mutations } from "@/store";
 import { globalVars } from "@/utils/constants";
+import { searchableTerm } from "@/utils/searchTerm";
 import ToggleSwitch from "@/components/settings/ToggleSwitch.vue";
 import SettingsItem from "@/components/settings/SettingsItem.vue";
 import ButtonGroup from "@/components/ButtonGroup.vue";
@@ -502,6 +504,7 @@ export default {
       error: null,
       searchExecuted: false,
       resultsEmpty: false,
+      limitedCount: 0,
       didApplySearchListing: false,
       hadInitialReq: false,
       initialReqFrozen: "",
@@ -1297,7 +1300,7 @@ export default {
       }
 
       for (const term of terms) {
-        if (term.length < globalVars.minSearchLength) {
+        if (!searchableTerm(term, globalVars.minSearchLength)) {
           this.error = this.$t("tools.advancedSearch.termTooShort", {
             minSearchLength: globalVars.minSearchLength,
           });
@@ -1349,6 +1352,7 @@ export default {
       }
 
       try {
+        let truncated = false;
         const rows = await toolsApi.search(
           null,
           this.activeSources,
@@ -1356,6 +1360,7 @@ export default {
           false,
           {
             ...dateParams,
+            onLimit: limited => { truncated = limited; },
             terms,
             termJoin: this.termsJoinAnd ? "and" : undefined,
             perSourceScopes,
@@ -1366,6 +1371,7 @@ export default {
           throw new Error("Invalid search response");
         }
 
+        this.limitedCount = truncated ? rows.length : 0;
         const listingItems = rows.map((searchResult) => {
           const resultSource = String(searchResult.source || "");
           const isDir = String(searchResult.type) === "directory";
@@ -1401,11 +1407,8 @@ export default {
         } else {
           this.resultsEmpty = false;
         }
-      } catch (err) {
-        this.error =
-          err && typeof err.message === "string"
-            ? err.message
-            : this.$t("errors.internal");
+      } catch {
+        this.error = this.$t("search.unavailable");
       } finally {
         this.loading = false;
       }

@@ -61,22 +61,6 @@
       </div>
     </div>
     <div v-if="files.length > 0" style="position: relative;">
-      <div v-if="showConflictPrompt" class="conflict-overlay">
-        <div class="card">
-          <div class="card-content">
-            <p>{{ $t("prompts.conflictsDetected") }}</p>
-          </div>
-          <div class="card-actions">
-            <button
-              type="button"
-              @click="resolveConflict(true)"
-              class="button button--flat button--red"
-            >
-              {{ $t("general.replace") }}
-            </button>
-          </div>
-        </div>
-      </div>
       <div class="upload-list">
         <div v-for="file in files" :key="file.id" class="upload-item">
           <i class="material-symbols file-icon">{{ file.type === "directory" ? "folder" : "insert_drive_file" }}</i> <!-- eslint-disable-line @intlify/vue-i18n/no-raw-text -->
@@ -249,9 +233,6 @@ export default {
     const folderInput = ref(null);
     const files = computed(() => uploadManager.queue);
     const isDragging = ref(false);
-    const showConflictPrompt = ref(false);
-    let conflictResolver = null;
-
     let wakeLock = null;
 
     // Upload settings
@@ -289,68 +270,28 @@ export default {
       }
     };
 
-    const handleConflict = (resolver) => {
-      conflictResolver = resolver;
+    const handleConflict = (resolve, folder, existing) => {
       mutations.showPrompt({
         name: "replace-rename",
         pinned: true,
-        confirm: (_event, option) => {
-          if (option === "overwrite") {
-            resolveConflict(true);
-          } else if (option === "rename") {
-            showRenamePrompt();
-          } else {
-            resolveConflict(false);
+        props: { uploadFolder: folder },
+        confirm: (event, option) => {
+          event.preventDefault();
+          mutations.closeTopPrompt();
+          if (option !== "rename") {
+            resolve(option === "overwrite");
+            return;
           }
+          mutations.showPrompt({
+            name: "rename",
+            props: {
+              item: { name: folder, type: "directory" },
+              parentItems: existing.map(name => ({ name })),
+              renameUpload: name => resolve({ rename: name }),
+            },
+          });
         },
       });
-    };
-
-    const resolveConflict = (overwrite) => {
-      if (conflictResolver) {
-        conflictResolver(overwrite);
-      }
-      mutations.closeTopPrompt(); // Only close the conflict prompt, return to upload prompt
-    };
-
-    const showRenamePrompt = () => {
-      mutations.closeTopPrompt(); // Only close the replace-rename prompt, keep upload prompt open
-      // Get the conflicting folder name from the upload queue
-      const conflictingFolder = uploadManager.getConflictingFolder();
-      if (!conflictingFolder) {
-        console.error("No conflicting folder found for rename");
-        return;
-      }
-
-      mutations.showPrompt({
-        name: "rename",
-        confirm: (newName) => {
-          renameUploadFolder(conflictingFolder, newName);
-        },
-        props: { folderName: conflictingFolder }
-      });
-    };
-
-    const renameUploadFolder = async (oldName, newName) => {
-      try {
-        // Check if the new name already exists
-        const existingItems = new Set(state.req.items.map(i => i.name));
-        if (existingItems.has(newName)) {
-          notify.showError(new Error(`A folder named "${newName}" already exists`));
-          return;
-        }
-
-        // Update upload manager with the new folder name
-        await uploadManager.renameFolder(oldName, newName);
-
-        // Resolve the conflict and continue upload
-        if (conflictResolver) {
-          conflictResolver({ rename: newName });
-        }
-        mutations.closeTopPrompt(); // Only close the rename prompt, return to upload prompt
-      } catch (error) {
-        console.error(error);
-      }
     };
 
     const acquireWakeLock = async () => {
@@ -658,10 +599,6 @@ export default {
       clearCompleted,
       hasCompleted,
       hasClearable,
-      showConflictPrompt,
-      resolveConflict,
-      showRenamePrompt,
-      renameUploadFolder,
       canPauseAll,
       canResumeAll,
       handleConflictAction,
@@ -773,25 +710,6 @@ export default {
   flex-direction: column;
   position: relative;
   padding: 1em;
-}
-
-.conflict-overlay {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background-color: rgba(0, 0, 0, 0.7);
-  z-index: 999;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-}
-
-.conflict-overlay .card {
-  background-color: var(--card-background-color);
-  padding: 1em;
-  border-radius: 8px;
 }
 
 /* Upload settings styles */

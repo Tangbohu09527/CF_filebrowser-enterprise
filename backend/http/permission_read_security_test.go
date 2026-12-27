@@ -1151,6 +1151,7 @@ func TestPermissionReadSecurity_PreviewTokenPermissionIntersection(t *testing.T)
 
 func TestPermissionReadSecurity_ArchiveReadsRecheckPermissions(t *testing.T) {
 	h := newPermissionReadSecurityHarness(t)
+	config.Auth.Key = t.Name()
 
 	t.Run("archive download creation requires Browse and Download", func(t *testing.T) {
 		for _, tc := range []struct {

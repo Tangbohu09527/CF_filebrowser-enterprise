@@ -30,6 +30,26 @@ test("info from search", async({ page, checkForErrors }) => {
   checkForErrors();
 })
 
+test("short Chinese search keeps the authorized source and folder", async ({ page, checkForErrors }) => {
+  const file = "皇宗大米主图.txt";
+  const params = new URLSearchParams({ source: GENERAL_COPY_SOURCE, path: `/myfolder/${file}` });
+  expect((await page.request.post(`/api/resources?${params}`, { data: 'fixture' })).status()).toBe(200);
+  await page.goto("/files/playwright%20%2B%20files/myfolder/");
+  await expect(page.getByText(file, { exact: true })).toBeVisible();
+  await page.locator('#search-bar-input').click();
+  await expect(page.locator('#results .searchContext:not(select)')).toContainText('/myfolder/');
+  for (const term of ["米", "主图", "皇宗"]) {
+    const searched = page.waitForResponse(response => {
+      const u = new URL(response.url());
+      return u.pathname.endsWith('/tools/search') && u.searchParams.get('query') === term;
+    });
+    await page.locator('#search-input').fill(term);
+    expect((await searched).status()).toBe(200);
+    await expect(page.locator(`li[aria-label="${file}"]`)).toBeVisible();
+  }
+  checkForErrors();
+});
+
 test("open from search", async({ page, checkForErrors }) => {
   await page.goto("/files/");
   await expect(page).toHaveTitle("Graham's Filebrowser - Files - playwright-files");
@@ -67,6 +87,18 @@ test("open markdown file from search", async({ page, checkForErrors }) => {
 })
 
 test("2x copy from listing to new folder", async({ page, checkForErrors }) => {
+  // A hard navigation can cancel the listing refresh after the success toast.
+  // Require the PATCH and the subsequent GET to finish before leaving.
+  const refreshed = async () => {
+    let committed = false;
+    const refresh = await page.waitForResponse(r => {
+      if (new URL(r.url()).pathname !== '/api/resources') return false;
+      if (r.request().method() === 'PATCH' && r.status() === 200) committed = true;
+      return committed && r.request().method() === 'GET';
+    });
+    expect(refresh.status()).toBe(200);
+    expect(await refresh.finished()).toBeNull();
+  };
   await page.goto("/files/");
   await expect(page).toHaveTitle("Graham's Filebrowser - Files - playwright-files");
   await page.locator('a[aria-label="copyme.txt"]').waitFor({ state: 'visible' });
@@ -78,7 +110,7 @@ test("2x copy from listing to new folder", async({ page, checkForErrors }) => {
   await expect(page.locator('div[aria-label="copy-prompt"] .listing-item[aria-selected="true"]')).toHaveCount(0);
   await page.locator('div[aria-label="copy-prompt"] .listing-item[aria-label="myfolder"]').click();
   await expect(page.locator('div[aria-label="copy-prompt"] .listing-item[aria-selected="true"]')).toHaveCount(1);
-  await page.locator('button[aria-label="Copy"]').click();
+  await Promise.all([refreshed(), page.locator('button[aria-label="Copy"]').click()]);
   await checkForNotification(page, "Files copied successfully!");
   await page.goto("/files/playwright%20%2B%20files/myfolder/");
   await expect(page).toHaveTitle("Graham's Filebrowser - Files - myfolder");
@@ -106,7 +138,7 @@ test("2x copy from listing to new folder", async({ page, checkForErrors }) => {
   await page.locator('button[aria-label="Copy file"]').click();
   await expect(copyDestLabel(page)).toHaveText(`/myfolder/ (${GENERAL_COPY_SOURCE})`);
   await page.locator('div[aria-label="copy-prompt"] .listing-item[aria-label="newfolder"]').click();
-  await page.locator('button[aria-label="Copy"]').click();
+  await Promise.all([refreshed(), page.locator('button[aria-label="Copy"]').click()]);
   await checkForNotification(page, "Files copied successfully!");
   await page.goto("/files/playwright%20%2B%20files/myfolder/newfolder/");
   await expect(page).toHaveTitle(/.* - newfolder/);
@@ -176,14 +208,25 @@ test("delete file moves to recycle bin and restores without overwriting", async(
   await row.getByRole('button', { name: 'Restore', exact: true }).click();
   const form = page.locator('.trash-restore');
   const conflictResponse = page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/restore'));
+  const checkedAttempt = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return response.request().method() === 'GET' && url.pathname.endsWith(`/trash/${moved.operation_id}`) && url.searchParams.has('restore_operation_id');
+  });
   await form.getByRole('button', { name: 'Confirm', exact: true }).click();
   expect((await conflictResponse).status()).toBe(409);
   await expect(page.locator('.trash-message')).toContainText('destination already exists');
-  await form.getByRole('button', { name: 'Check operation', exact: true }).click();
-  await expect(form).toHaveCount(0);
-  await row.getByRole('button', { name: 'Restore', exact: true }).click();
+  expect((await (await checkedAttempt).json()).restore_attempt.error_code).toBe('target_exists');
+  await expect(form).toBeVisible();
+  await expect(page.getByLabel('Destination path including file name')).toBeEditable();
+  await form.getByRole('button', { name: 'Choose a restore folder' }).click();
+  await page.locator('div[aria-label="pathPicker-prompt"] .listing-item[aria-label="myfolder"]').click();
+  await page.locator('div[aria-label="pathPicker-prompt"] button[aria-label="Select"]').click();
+  await expect(page.getByLabel('Destination path including file name')).toHaveValue('/myfolder/deleteme.txt');
   await page.getByLabel('Destination path including file name').fill(restoredPath);
   await page.locator('.trash-restore').getByRole('button', { name: 'Confirm', exact: true }).click();
+  await expect(form).toHaveCount(0);
+  await expect(row).toHaveCount(0);
+  await page.locator('.trash-filters select').filter({has: page.locator('option[value="restored"]')}).selectOption('restored');
   await expect(row).toContainText('Restored');
   const restored = await page.request.get(`/api/resources?${new URLSearchParams({ source: moved.source, path: restoredPath, checksum: 'sha256' })}`);
   expect(restored.status()).toBe(200);
@@ -195,17 +238,52 @@ test("delete file moves to recycle bin and restores without overwriting", async(
   checkForErrors(0, 1);
 })
 
-test("directory delete is explicitly refused without permanent deletion", async({ page, checkForErrors }) => {
+test("directory deletion requires a second confirmation and never sends a permanent delete", async({ page, checkForErrors }) => {
   await page.goto('/files/');
   await page.locator('a[aria-label="folder#hash"]').click({ button: 'right' });
   await page.locator('button[aria-label="Delete"]').click();
   const mutations: string[] = [];
-  page.on('request', request => { if (request.method() === 'DELETE' || (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/api/trash'))) mutations.push(request.method()); });
+  page.on('request', request => { if (request.method() === 'DELETE' || (request.method() === 'POST' && new URL(request.url()).pathname.startsWith('/api/trash'))) mutations.push(request.method()); });
   await page.locator('button[aria-label="Confirm-Delete"]').click();
-  await expect(page.locator('.error-banner')).toContainText('Directories and symlinks cannot be moved');
+  await expect(page.locator('.folder-preview')).toContainText('Recycle');
+  await expect(page.getByRole('button', {name: 'Confirm-Directory-Recycle'})).toBeEnabled();
   expect(mutations).toEqual([]);
   await page.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(page.locator('a[aria-label="folder#hash"]')).toBeVisible();
+
+  // Verify a separately confirmed directory operation on disposable files,
+  // including two nested paths and a restore with no pre-existing parents.
+  const dir = `recycle-demo-${Date.now()}`;
+  for (const name of ['a.txt', 'sub/b.txt']) {
+    const params = new URLSearchParams({ source: GENERAL_COPY_SOURCE, path: `/${dir}/${name}` });
+    const create = await page.request.post(`/api/resources?${params}`, { data: name });
+    expect(create.status()).toBe(200);
+  }
+  await page.reload();
+  await page.locator(`a[aria-label="${dir}"]`).click({ button: 'right' });
+  await page.locator('button[aria-label="Delete"]').click();
+  await page.locator('button[aria-label="Confirm-Delete"]').click();
+  await expect(page.locator('.folder-preview')).toContainText('Recycle 2 files');
+  expect(mutations).toEqual([]);
+  await page.locator('button[aria-label="Confirm-Directory-Recycle"]').click();
+  await checkForNotification(page, "In recycle bin");
+  await expect(page.locator(`a[aria-label="${dir}"]`)).toHaveCount(0);
+  expect(mutations).toEqual(['POST']);
+  await page.getByRole('link', { name: 'Recycle bin', exact: true }).click();
+  await page.locator('.trash-query input').fill(dir);
+  await page.locator('.trash-filters button[type="submit"]').click();
+  await expect(page.locator('.trash-table-wrap tbody tr')).toHaveCount(2);
+  await page.locator('.trash-table-wrap thead input[type="checkbox"]').check();
+  await page.getByRole('button', { name: 'Restore selected (2)' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Confirm', exact: true }).click();
+  await expect(page.locator('.trash-message')).toContainText('Restored 2 files. 0 need attention.');
+  for (const name of ['a.txt', 'sub/b.txt']) {
+    const params = new URLSearchParams({ source: GENERAL_COPY_SOURCE, path: `/${dir}/${name}`, content: 'true' });
+    const restored = await page.request.get(`/api/resources?${params}`);
+    expect(restored.status()).toBe(200);
+    expect((await restored.json()).content).toBe(name);
+  }
+  expect(mutations).not.toContain('DELETE');
   checkForErrors();
 })
 

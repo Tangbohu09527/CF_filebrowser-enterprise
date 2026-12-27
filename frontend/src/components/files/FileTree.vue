@@ -607,7 +607,8 @@ export default {
           mutations.setReload(true);
         } catch (error) {
           mutations.closeTopPrompt();
-          throw error;
+          mutations.setReload(true);
+          notify.showError(error.message || this.$t("prompts.moveFailed"));
         }
       };
       if (conflict) {

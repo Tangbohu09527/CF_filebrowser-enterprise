@@ -1,3 +1,4 @@
+import i18n from '@/i18n'
 import { notify } from '@/notify'
 import { mutations, state } from '@/store'
 import { globalVars } from '@/utils/constants'
@@ -719,73 +720,52 @@ export function post(
   }
 }
 
-export async function moveCopy(
-  items,
-  action = 'copy',
-  overwrite = false,
-  rename = false
-) {
-  if (!items || !Array.isArray(items) || items.length === 0) {
-    throw new Error('items array is required and must not be empty')
-  }
-
+// A 207 is not a success toast. Return only complete receipts, and identify
+// failed inputs by position (public shares intentionally return no paths).
+async function transfer(apiPath, items, action, overwrite, rename, shared) {
+  if (!Array.isArray(items) || !items.length) throw new Error('No files selected')
+  const changes = items.map(item => ({
+    fromPath: item.from,
+    toPath: item.to,
+    ...(!shared && { fromSource: item.fromSource, toSource: item.toSource }),
+  }))
+  const headers = { 'Content-Type': 'application/json' }
+  if (!shared) headers.sessionId = state.sessionId
+  else if (state.shareInfo.token) headers['X-Auth-Token'] = state.shareInfo.token
+  const unknown = () => Object.assign(new Error(i18n.global.t('prompts.transferCheck')), { retryIndexes: [] })
+  let response, data
   try {
-    // Build request body with proper format
-    const requestBody = {
-      items: items.map(item => ({
-        fromSource: item.fromSource,
-        fromPath: item.from,
-        toSource: item.toSource,
-        toPath: item.to
-      })),
-      action: action,
-      overwrite: overwrite,
-      rename: rename
-    }
-
-    const apiPath = getApiPath('resources')
-    // We use fetch directly here instead of fetchURL because fetchURL throws on non-2xx status,
-    // consuming the response body as text. We need to parse the JSON response for 500/207 errors.
-    // We need to manually add headers that fetchURL adds.
-    const headers = {
-      'Content-Type': 'application/json',
-      'sessionId': state.sessionId
-    }
-
-    const response = await fetch(apiPath, {
-      method: 'PATCH',
-      headers: headers,
-      body: JSON.stringify(requestBody),
-      credentials: 'same-origin'
+    response = await fetch(apiPath, {
+      method: 'PATCH', headers, credentials: 'same-origin',
+      body: JSON.stringify({ items: changes, action, overwrite, rename }),
     })
-
-    const data = await response.json()
-
-    // 200 = all succeeded, 207 = partial success (some succeeded, some failed)
-    if (response.status === 200 || response.status === 207) {
-      return data
-    }
-
-    // For other error status codes (like 500), preserve the response data
-    const error = new Error(data.message || response.statusText)
-    error.status = response.status
-    // Attach the response data so the caller can access failed items
-    if (data.failed) {
-      error.failed = data.failed
-    }
-    if (data.succeeded) {
-      error.succeeded = data.succeeded
-    }
-    throw error
-  } catch (err) {
-    // For 500 errors with response data, don't show notification here
-    // Let the caller handle it with the attached error data
-    // Only show notification for unexpected errors (no status or not 500)
-    if (!err.status || (err.status !== 500 && err.status !== 200 && err.status !== 207)) {
-      notify.showError(err.message || 'Error moving/copying resources')
-    }
-    throw err
+    data = await response.json()
+  } catch {
+    throw unknown()
   }
+  const { succeeded, failed, failedIndexes = [], uncertainIndexes = [] } = data || {}
+  if (!Array.isArray(succeeded) || !Array.isArray(failed) || succeeded.length + failed.length !== items.length) {
+    throw unknown()
+  }
+  if (response.status === 200 && !failed.length) return data
+  if (!failed.length || !Array.isArray(failedIndexes) || !Array.isArray(uncertainIndexes) ||
+      failedIndexes.length !== failed.length || new Set(failedIndexes).size !== failed.length ||
+      failedIndexes.some(i => !Number.isInteger(i) || i < 0 || i >= items.length) ||
+      uncertainIndexes.some(i => !failedIndexes.includes(i))) throw unknown()
+  const retryIndexes = failedIndexes.filter(i => !uncertainIndexes.includes(i))
+  const details = failed.slice(0, 3).map((entry, i) => {
+    const item = items[failedIndexes[i]]
+    const reason = response.status === 409 || entry.message === 'file version changed or target exists'
+      ? i18n.global.t('prompts.transferConflict') : entry.message
+    return [item.name || item.from, reason].filter(Boolean).join(' — ')
+  })
+  if (succeeded.length) details.unshift(i18n.global.t('prompts.partialSuccess', { succeeded: succeeded.length, failed: failed.length }))
+  if (uncertainIndexes.length) details.push(i18n.global.t('prompts.transferCheck'))
+  throw Object.assign(new Error(details.join('\n')), { status: response.status, failed, succeeded, retryIndexes })
+}
+
+export async function moveCopy(items, action = 'copy', overwrite = false, rename = false) {
+  return transfer(getApiPath('resources'), items, action, overwrite, rename, false)
 }
 
 export async function checksum(source, path, algo) {
@@ -854,7 +834,7 @@ export function getPreviewURL(source, path, modified) {
 
 // POST /api/resources/archive - Create an archive
 export async function createArchive(opts) {
-  const { fromSource, toSource, paths, destination, format, compression, deleteAfter } = opts;
+  const { fromSource, toSource, paths, destination, format, compression } = opts;
   if (!fromSource || !paths?.length || !destination) {
     throw new Error("fromSource, paths, and destination are required");
   }
@@ -865,7 +845,6 @@ export async function createArchive(opts) {
     ...(toSource && toSource !== fromSource && { toSource }),
     ...(format && { format }),
     ...(compression !== undefined && compression !== null && { compression }),
-    ...(deleteAfter && { deleteAfter: true }),
   };
   try {
     const apiPath = getApiPath("resources/archive");
@@ -876,14 +855,16 @@ export async function createArchive(opts) {
     });
     return response.json();
   } catch (err) {
-    notify.showError(err.message || "Error creating archive");
+    notify.showError(err.status === 409 ? i18n.global.t('prompts.archiveConflict')
+      : !err.status || err.status >= 500 ? i18n.global.t('prompts.archiveCheckResult')
+      : err.message || "Error creating archive");
     throw err;
   }
 }
 
 // POST /api/resources/unarchive - Extract an archive
 export async function unarchive(opts) {
-  const { fromSource, toSource, path, destination, deleteAfter } = opts;
+  const { fromSource, toSource, path, destination } = opts;
   if (!fromSource || !path || !destination) {
     throw new Error("fromSource, path, and destination are required");
   }
@@ -892,7 +873,6 @@ export async function unarchive(opts) {
     ...(toSource && toSource !== fromSource && { toSource }),
     path,
     destination,
-    ...(deleteAfter && { deleteAfter: true }),
   };
   try {
     const apiPath = getApiPath("resources/unarchive");
@@ -903,7 +883,9 @@ export async function unarchive(opts) {
     });
     return response.json();
   } catch (err) {
-    notify.showError(err.message || "Error extracting archive");
+    notify.showError(err.status === 409 ? i18n.global.t('prompts.archiveConflict')
+      : !err.status || err.status >= 500 ? i18n.global.t('prompts.archiveCheckResult')
+      : err.message || "Error extracting archive");
     throw err;
   }
 }
@@ -1204,57 +1186,6 @@ export async function bulkDeletePublic(items) {
   }
 }
 
-export async function moveCopyPublic(
-  hash,
-  items,
-  action = 'copy',
-  overwrite = false,
-  rename = false
-) {
-  if (!items || !Array.isArray(items) || items.length === 0) {
-    throw new Error('items array is required and must not be empty')
-  }
-
-  try {
-    const requestBody = {
-      items: items.map(item => ({
-        fromPath: item.from,
-        toPath: item.to
-      })),
-      action: action,
-      overwrite: overwrite,
-      rename: rename
-    }
-
-    const apiPath = getPublicApiPath('resources', { hash: hash })
-    const response = await fetch(apiPath, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(state.shareInfo.token && { 'X-Auth-Token': state.shareInfo.token })
-      },
-      body: JSON.stringify(requestBody),
-    })
-
-    const data = await response.json()
-
-    if (response.status === 200 || response.status === 207) {
-      return data
-    }
-
-    const error = new Error(data.message || response.statusText)
-    error.status = response.status
-    if (data.failed) {
-      error.failed = data.failed
-    }
-    if (data.succeeded) {
-      error.succeeded = data.succeeded
-    }
-    throw error
-  } catch (err) {
-    if (err.status && err.status !== 200 && err.status !== 207) {
-      console.error(err.message || 'Error moving/copying resources')
-    }
-    throw err
-  }
+export async function moveCopyPublic(hash, items, action = 'copy', overwrite = false, rename = false) {
+  return transfer(getPublicApiPath('resources', { hash }), items, action, overwrite, rename, true)
 }
